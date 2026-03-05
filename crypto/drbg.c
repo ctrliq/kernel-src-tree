@@ -487,6 +487,10 @@ static int drbg_kcapi_generate(struct crypto_rng *tfm,
 			       u8 *dst, unsigned int dlen)
 {
 	struct drbg_state *drbg = crypto_rng_ctx(tfm);
+	bool reseed = (crypto_tfm_get_flags(crypto_rng_tfm(tfm)) &
+		       CRYPTO_TFM_REQ_NEED_RESEED) ==
+		       CRYPTO_TFM_REQ_NEED_RESEED;
+	int err;
 
 	/*
 	 * Break the request into multiple requests if needed, to avoid
@@ -494,17 +498,31 @@ static int drbg_kcapi_generate(struct crypto_rng *tfm,
 	 */
 	do {
 		unsigned int n = min(dlen, DRBG_MAX_REQUEST_BYTES);
-		int err;
 
 		mutex_lock(&drbg->drbg_mutex);
+		if (reseed) {
+			/* 9.3.1 steps 7.1 through 7.3 */
+			err = drbg_seed(drbg, src, slen, true);
+			if (err) {
+				mutex_unlock(&drbg->drbg_mutex);
+				goto out;
+			}
+			/* 9.3.1 step 7.4 */
+			src = NULL;
+			slen = 0;
+		}
 		err = drbg_generate(drbg, dst, n, src, slen);
 		mutex_unlock(&drbg->drbg_mutex);
 		if (err < 0)
-			return err;
+			goto out;
 		dst += n;
 		dlen -= n;
 	} while (dlen);
-	return 0;
+out:
+	crypto_tfm_clear_flags(crypto_rng_tfm(tfm),
+			       CRYPTO_TFM_REQ_NEED_RESEED);
+
+	return err;
 }
 
 /* Uninstantiate the DRBG. */
