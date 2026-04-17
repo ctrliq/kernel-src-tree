@@ -9,6 +9,7 @@
 #include <crypto/utils.h>
 #include <linux/export.h>
 #include <linux/module.h>
+#include <linux/fips.h>
 
 /**
  * aescfb_encrypt - Perform AES-CFB encryption on a block of data
@@ -200,6 +201,8 @@ static int __init libaescfb_init(void)
 
 		if (aes_prepareenckey(&key, aescfb_tv[i].key, aescfb_tv[i].klen)) {
 			pr_err("aes_prepareenckey() failed on vector %d\n", i);
+			if (fips_enabled)
+				panic("aes_prepareenckey() failed on vector %d\n", i);
 			return -ENODEV;
 		}
 
@@ -207,6 +210,8 @@ static int __init libaescfb_init(void)
 			       aescfb_tv[i].iv);
 		if (memcmp(buf, aescfb_tv[i].ctext, aescfb_tv[i].len)) {
 			pr_err("aescfb_encrypt() #1 failed on vector %d\n", i);
+			if (fips_enabled)
+				panic("aescfb_encrypt() #1 failed on vector %d\n", i);
 			return -ENODEV;
 		}
 
@@ -214,6 +219,8 @@ static int __init libaescfb_init(void)
 		aescfb_decrypt(&key, buf, buf, aescfb_tv[i].len, aescfb_tv[i].iv);
 		if (memcmp(buf, aescfb_tv[i].ptext, aescfb_tv[i].len)) {
 			pr_err("aescfb_decrypt() failed on vector %d\n", i);
+			if (fips_enabled)
+				panic("aescfb_decrypt() failed on vector %d\n", i);
 			return -ENODEV;
 		}
 
@@ -221,6 +228,8 @@ static int __init libaescfb_init(void)
 		aescfb_encrypt(&key, buf, buf, aescfb_tv[i].len, aescfb_tv[i].iv);
 		if (memcmp(buf, aescfb_tv[i].ctext, aescfb_tv[i].len)) {
 			pr_err("aescfb_encrypt() #2 failed on vector %d\n", i);
+			if (fips_enabled)
+				panic("aescfb_encrypt() #2 failed on vector %d\n", i);
 
 			return -ENODEV;
 		}
