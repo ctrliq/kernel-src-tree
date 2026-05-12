@@ -107,15 +107,24 @@ static int pem_pw_cb(char *buf, int len, int w, void *v)
 	return pwlen;
 }
 
+#ifdef USE_PKCS11_PROVIDER
+static OSSL_PROVIDER *pkcs11_prov;
+static OSSL_PROVIDER *default_prov;
+#elif defined(USE_PKCS11_ENGINE)
+static ENGINE *pkcs11_engine;
+#endif
+
 static EVP_PKEY *read_private_key_pkcs11(const char *private_key_name)
 {
 	EVP_PKEY *private_key = NULL;
 #ifdef USE_PKCS11_PROVIDER
 	OSSL_STORE_CTX *store;
 
-	if (!OSSL_PROVIDER_try_load(NULL, "pkcs11", true))
+	pkcs11_prov = OSSL_PROVIDER_try_load(NULL, "pkcs11", true);
+	if (!pkcs11_prov)
 		ERR(1, "OSSL_PROVIDER_try_load(pkcs11)");
-	if (!OSSL_PROVIDER_try_load(NULL, "default", true))
+	default_prov = OSSL_PROVIDER_try_load(NULL, "default", true);
+	if (!default_prov)
 		ERR(1, "OSSL_PROVIDER_try_load(default)");
 
 	store = OSSL_STORE_open(private_key_name, NULL, NULL, NULL, NULL);
@@ -148,6 +157,7 @@ static EVP_PKEY *read_private_key_pkcs11(const char *private_key_name)
 		drain_openssl_errors(__LINE__, 1);
 	else
 		ERR(1, "ENGINE_init");
+	pkcs11_engine = e;
 	if (key_pass)
 		ERR(!ENGINE_ctrl_cmd_string(e, "PIN", key_pass, 0), "Set PKCS#11 PIN");
 	private_key = ENGINE_load_private_key(e, private_key_name, NULL, NULL);
@@ -230,14 +240,14 @@ int main(int argc, char **argv)
 	unsigned long module_size, sig_size;
 	unsigned int use_signed_attrs;
 	const EVP_MD *digest_algo;
-	EVP_PKEY *private_key;
+	EVP_PKEY *private_key = NULL;
 #ifndef USE_PKCS7
 	CMS_ContentInfo *cms = NULL;
 	unsigned int use_keyid = 0;
 #else
 	PKCS7 *pkcs7 = NULL;
 #endif
-	X509 *x509;
+	X509 *x509 = NULL;
 	BIO *bd, *bm;
 	int opt, n;
 	OpenSSL_add_all_algorithms();
@@ -356,7 +366,7 @@ int main(int argc, char **argv)
 
 		if (sign_only) {
 			BIO_free(bm);
-			return 0;
+			goto out;
 		}
 	}
 
@@ -406,5 +416,26 @@ int main(int argc, char **argv)
 	if (replace_orig)
 		ERR(rename(dest_name, module_name) < 0, "%s", dest_name);
 
+out:
+#ifndef USE_PKCS7
+	CMS_ContentInfo_free(cms);
+#else
+	PKCS7_free(pkcs7);
+#endif
+	X509_free(x509);
+	EVP_PKEY_free(private_key);
+#ifdef USE_PKCS11_PROVIDER
+	if (pkcs11_prov) {
+		OSSL_PROVIDER_unload(pkcs11_prov);
+		if (default_prov)
+			OSSL_PROVIDER_unload(default_prov);
+		OPENSSL_cleanup();
+	}
+#elif defined(USE_PKCS11_ENGINE)
+	if (pkcs11_engine) {
+		ENGINE_finish(pkcs11_engine);
+		ENGINE_free(pkcs11_engine);
+	}
+#endif
 	return 0;
 }
