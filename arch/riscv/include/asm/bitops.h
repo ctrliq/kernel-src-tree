@@ -44,7 +44,7 @@
 #error "Unexpected BITS_PER_LONG"
 #endif
 
-static __always_inline unsigned long variable__ffs(unsigned long word)
+static __always_inline __attribute_const__ unsigned long variable__ffs(unsigned long word)
 {
 	if (!riscv_has_extension_likely(RISCV_ISA_EXT_ZBB))
 		return generic___ffs(word);
@@ -69,7 +69,7 @@ static __always_inline unsigned long variable__ffs(unsigned long word)
 	 (unsigned long)__builtin_ctzl(word) :	\
 	 variable__ffs(word))
 
-static __always_inline unsigned long variable__fls(unsigned long word)
+static __always_inline __attribute_const__ unsigned long variable__fls(unsigned long word)
 {
 	if (!riscv_has_extension_likely(RISCV_ISA_EXT_ZBB))
 		return generic___fls(word);
@@ -94,7 +94,7 @@ static __always_inline unsigned long variable__fls(unsigned long word)
 	 (unsigned long)(BITS_PER_LONG - 1 - __builtin_clzl(word)) :	\
 	 variable__fls(word))
 
-static __always_inline int variable_ffs(int x)
+static __always_inline __attribute_const__ int variable_ffs(int x)
 {
 	if (!riscv_has_extension_likely(RISCV_ISA_EXT_ZBB))
 		return generic_ffs(x);
