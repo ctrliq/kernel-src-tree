@@ -157,6 +157,7 @@ start_request:
 		op = &alg->op;
 	} else {
 		enginectx = crypto_tfm_ctx(async_req->tfm);
+		op = &enginectx->op;
 
 		if (!op->do_one_request) {
 			dev_err(engine->dev, "failed to do request\n");
