@@ -723,7 +723,7 @@ void fsl_asrc_m2m_exit(struct fsl_asrc *asrc)
 }
 EXPORT_SYMBOL_GPL(fsl_asrc_m2m_exit);
 
-MODULE_IMPORT_NS("DMA_BUF");
+MODULE_IMPORT_NS(DMA_BUF);
 MODULE_AUTHOR("Shengjiu Wang <Shengjiu.Wang@nxp.com>");
 MODULE_DESCRIPTION("Freescale ASRC M2M driver");
 MODULE_LICENSE("GPL");
