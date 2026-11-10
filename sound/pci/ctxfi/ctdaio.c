@@ -167,7 +167,7 @@ static int dao_set_left_input(struct dao *dao, struct rsc *input)
 	struct daio *daio = &dao->daio;
 	int i;
 
-	entry = kzalloc_objs(*entry, daio->rscl.msr, GFP_KERNEL);
+	entry = kzalloc_objs(*entry, daio->rscl.msr);
 	if (!entry)
 		return -ENOMEM;
 
@@ -196,7 +196,7 @@ static int dao_set_right_input(struct dao *dao, struct rsc *input)
 	struct daio *daio = &dao->daio;
 	int i;
 
-	entry = kzalloc_objs(*entry, daio->rscr.msr, GFP_KERNEL);
+	entry = kzalloc_objs(*entry, daio->rscr.msr);
 	if (!entry)
 		return -ENOMEM;
 
@@ -679,7 +679,7 @@ int daio_mgr_create(struct hw *hw, void **rdaio_mgr)
 	struct imapper *entry;
 
 	*rdaio_mgr = NULL;
-	daio_mgr = kzalloc_obj(*daio_mgr, GFP_KERNEL);
+	daio_mgr = kzalloc_obj(*daio_mgr);
 	if (!daio_mgr)
 		return -ENOMEM;
 
@@ -690,7 +690,7 @@ int daio_mgr_create(struct hw *hw, void **rdaio_mgr)
 	spin_lock_init(&daio_mgr->mgr_lock);
 	spin_lock_init(&daio_mgr->imap_lock);
 	INIT_LIST_HEAD(&daio_mgr->imappers);
-	entry = kzalloc_obj(*entry, GFP_KERNEL);
+	entry = kzalloc_obj(*entry);
 	if (!entry) {
 		err = -ENOMEM;
 		goto error2;
