@@ -1360,6 +1360,7 @@ static inline bool bio_iov_bvec_aligned(const struct bio *bio,
 int bio_iov_iter_get_pages(struct bio *bio, struct iov_iter *iter,
 			   unsigned mem_align_mask, unsigned len_align_mask)
 {
+	struct iov_iter saved_iter;
 	int ret = 0;
 
 	if (WARN_ON_ONCE(bio_flagged(bio, BIO_CLONED)))
@@ -1377,6 +1378,8 @@ int bio_iov_iter_get_pages(struct bio *bio, struct iov_iter *iter,
 
 	if (iov_iter_extract_will_pin(iter))
 		bio_set_flag(bio, BIO_PAGE_PINNED);
+
+	saved_iter = *iter;
 	do {
 		/*
 		 * DMA engines typically have both memory address and length alignment
@@ -1405,6 +1408,7 @@ int bio_iov_iter_get_pages(struct bio *bio, struct iov_iter *iter,
 			bio_release_pages(bio, false);
 			bio_clear_flag(bio, BIO_PAGE_PINNED);
 			bio->bi_vcnt = 0;
+			*iter = saved_iter;
 		} else {
 			ret = __bio_iov_iter_get_pages(bio, iter);
 		}
