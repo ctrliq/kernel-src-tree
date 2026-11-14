@@ -49,6 +49,7 @@
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_cache.h>
 #include <rdma/ib_addr.h>
+#include <rdma/ib_umem.h>
 #include <rdma/rw.h>
 #include <rdma/lag.h>
 
@@ -2263,6 +2264,7 @@ int ib_destroy_cq_user(struct ib_cq *cq, struct ib_udata *udata)
 		return ret;
 	}
 
+	ib_umem_release(cq->umem);
 	rdma_restrack_commit_del(&cq->res);
 	kfree(cq);
 	return ret;
