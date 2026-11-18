@@ -2231,12 +2231,6 @@ struct ib_cq *__ib_create_cq(struct ib_device *device,
 		kfree(cq);
 		return ERR_PTR(ret);
 	}
-	/*
-	 * We are in kernel verbs flow and drivers are not allowed
-	 * to set umem pointer, it needs to stay NULL.
-	 */
-	WARN_ON_ONCE(cq->umem);
-
 	rdma_restrack_add(&cq->res);
 	return cq;
 }
@@ -2271,7 +2265,6 @@ int ib_destroy_cq_user(struct ib_cq *cq, struct ib_udata *udata)
 		return ret;
 	}
 
-	ib_umem_release(cq->umem);
 	rdma_restrack_commit_del(&cq->res);
 	kfree(cq);
 	return ret;
