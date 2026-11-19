@@ -116,6 +116,7 @@ err:
 
 void __exit skx_adxl_put(void)
 {
+	adxl_component_count = 0;
 	kfree(adxl_values);
 	kfree(adxl_msg);
 }
