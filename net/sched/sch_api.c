@@ -543,7 +543,7 @@ static struct qdisc_size_table *qdisc_get_stab(struct nlattr *opt,
 		return ERR_PTR(-EINVAL);
 	}
 
-	stab = kmalloc(struct_size(stab, data, tsize), GFP_KERNEL);
+	stab = kmalloc_flex(*stab, data, tsize, GFP_KERNEL);
 	if (!stab)
 		return ERR_PTR(-ENOMEM);
 
@@ -681,7 +681,7 @@ static struct hlist_head *qdisc_class_hash_alloc(unsigned int n)
 	struct hlist_head *h;
 	unsigned int i;
 
-	h = kvmalloc_array(n, sizeof(struct hlist_head), GFP_KERNEL);
+	h = kvmalloc_objs(struct hlist_head, n, GFP_KERNEL);
 
 	if (h != NULL) {
 		for (i = 0; i < n; i++)
