@@ -11,6 +11,7 @@ comparing its commits with the previous branch they were cherry-picked
 from. Those results go into a second comment with one table for the
 previous branch and one for the commits compared with upstream instead.
 """
+from collections import Counter
 from datetime import datetime, timezone
 import json
 import os
@@ -163,7 +164,12 @@ def checked_rebase(value):
             raise CommentError("The rebase summary has a malformed partial flag")
         rebase["partial"] = value["partial"]
     if "error" in value:
-        rebase["error"] = checked_text(value["error"], 4000)
+        error = checked_text(value["error"], 4000)
+        if not error.strip():
+            # An empty error would let a summary with no result lists
+            # through as a successful comparison, like checked_results rejects
+            raise CommentError("The rebase summary contains an empty error message")
+        rebase["error"] = error
     for key in ("matches", "fallback", "skipped"):
         if key not in value:
             if "error" not in rebase:
@@ -218,6 +224,49 @@ def checked_rebase(value):
         raise CommentError("The rebase summary reports results without the "
                            "previous-branch tip it fetched")
     return rebase
+
+
+def covered_rebase(rebase, results):
+    """Check the rebase summary accounts for every PR commit exactly once:
+    each one either matched a previous-branch counterpart or did not"""
+    if "matches" not in rebase and "fallback" not in rebase:
+        # An incomplete comparison reports its error instead
+        return
+    listed = [entry["backport"] for entry in rebase.get("matches", [])]
+    listed += [entry["backport"] for entry in rebase.get("fallback", [])]
+    counts = Counter(listed)
+    pr_commits = {result["backport"] for result in results}
+    missing = sorted(pr_commits - counts.keys())
+    unknown = [sha for sha in listed if sha not in pr_commits]
+    duplicated = [sha for sha, count in counts.items() if count > 1]
+    counterparts = Counter(entry["counterpart"] for entry in rebase.get("matches", [])
+                           if "counterpart" in entry)
+    re_claimed = [sha for sha, count in counterparts.items() if count > 1]
+    problems = []
+    if missing:
+        problems.append(f"{plural(len(missing), 'PR commit')} "
+                        f"{'has' if len(missing) == 1 else 'have'} no entry: "
+                        + ", ".join(f"`{sha[:12]}`" for sha in missing))
+    if unknown:
+        problems.append(f"{plural(len(unknown), 'entry')} "
+                        f"{'names' if len(unknown) == 1 else 'name'} commits outside "
+                        "the pull request: "
+                        + ", ".join(f"`{sha[:12]}`" for sha in unknown))
+    if duplicated:
+        problems.append(f"{plural(len(duplicated), 'commit')} "
+                        f"{'is' if len(duplicated) == 1 else 'are'} listed more than once: "
+                        + ", ".join(f"`{sha[:12]}`" for sha in sorted(duplicated)))
+    if re_claimed:
+        # The producer claims each previous-branch commit at most once:
+        # a summary pairing two PR commits with one old commit did not
+        # come from it
+        problems.append(f"{plural(len(re_claimed), 'previous-branch commit')} "
+                        f"{'is' if len(re_claimed) == 1 else 'are'} claimed by more "
+                        "than one backport: "
+                        + ", ".join(f"`{sha[:12]}`" for sha in sorted(re_claimed)))
+    if problems:
+        raise CommentError("The previous-branch results do not cover the pull "
+                           "request: " + "; ".join(problems))
 
 
 def code_span(text):
@@ -631,8 +680,7 @@ def main():
              "run": run["html_url"]}
 
     summary = {"head_sha": run["head_sha"], "base_sha": pr["base"]["sha"]}
-    results, report, raw = [], None, {}
-    artifacts = []
+    results, report, rebase = [], None, None
     try:
         # A retry of another job can reuse these results, but a comparison
         # retry must never fall back to artifacts from an earlier attempt.
@@ -652,47 +700,36 @@ def main():
         summary["base_sha"] = raw["base_sha"]
         if "error" in raw:
             summary["error"] = checked_text(raw["error"], 4000)
-        if (job["conclusion"] != "success" and "error" not in summary
-                and not any(result["status"] == "failed" for result in results)
-                # A rebase comparison that failed on its own leaves the job
-                # failed with every upstream comparison intact: its error
-                # goes in the rebase comment, and the upstream comment must
-                # not report the whole comparison incomplete. The failure
-                # may be the whole comparison (a fetch error) or a single
-                # pair that could not run; both leave the upstream
-                # comparisons succeeded. The pair scan goes through the
-                # validator's list check: a malformed summary reaches the
-                # validator instead of raising here
-                and not ("rebase" in raw and isinstance(raw["rebase"], dict)
-                         and ("error" in raw["rebase"]
-                              or (isinstance(raw["rebase"].get("matches"), list)
-                                  and any(isinstance(item, dict)
-                                          and item.get("status") == "failed"
-                                          for item in
-                                          raw["rebase"]["matches"]))))):
-            summary["error"] = f"The comparison job ended with {job['conclusion']}."
     except CommentError as error:
         summary["error"] = str(error)
-        # A rejected artifact must not supply rebase results either: its
-        # head SHA and run attempt were never confirmed to be this run's
-        raw = {}
     else:
+        failed = any(result["status"] == "failed" for result in results)
+        if "rebase" in raw:
+            try:
+                rebase = checked_rebase(raw["rebase"])
+                covered_rebase(rebase, results)
+            except CommentError as error:
+                rebase = {"previous_branch": "unknown", "error": str(error)}
+            else:
+                # Only a valid comparison can explain a failed job. Keep a
+                # previous-branch failure out of a successful upstream result.
+                failed = failed or "error" in rebase or any(
+                    pair["status"] == "failed" for pair in rebase.get("matches", []))
+        conclusion = job["conclusion"]
+        if (conclusion != "success" and "error" not in summary
+                and not (conclusion == "failure" and failed)):
+            summary["error"] = f"The comparison job ended with {conclusion}."
         html = find_artifact(artifacts, f"diffofdiffs-report-{attempt}.html")
         if html:
             report = {"url": f"{links['repo']}/actions/runs/{run_id}/artifacts/{html['id']}",
                       "expires": html["expires_at"]}
 
-    problem = False
     body, problem = comment_body(summary, results, links, report)
     post_comment(pr["number"], repository, body)
 
     # The previous-branch view of a rolling-release rebase, in its own
     # comment so the standard upstream comment stays untouched
-    if "rebase" in raw:
-        try:
-            rebase = checked_rebase(raw["rebase"])
-        except CommentError as error:
-            rebase = {"previous_branch": "unknown", "error": str(error)}
+    if rebase is not None:
         prev_report = None
         html = find_artifact(artifacts, f"diffofdiffs-report-prevbranch-{attempt}.html")
         if html:

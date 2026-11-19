@@ -166,3 +166,79 @@ class RebaseCommentTest(unittest.TestCase):
         body = self.render("no_reference", fallback=[entry])
         self.assertNotIn("No differences were found", body)
         self.assertIn("No backports were compared with the previous branch", body)
+
+
+class PublishTest(unittest.TestCase):
+    head, base, old = ("a" * 40, "b" * 40, "c" * 40)
+
+    def publish(self, conclusion, **fields):
+        results = [{"backport": self.head, "upstream": self.base, "status": "matches"}]
+        artifact = {"head_sha": self.head, "base_sha": self.base, "run_attempt": 1,
+                    "results": results, **fields}
+        run = {"head_sha": self.head, "html_url": "run",
+               "pull_requests": [{"number": 1, "base": {"sha": self.base}}]}
+        job = {"name": "compare-backports", "run_attempt": 1, "status": "completed",
+               "conclusion": conclusion}
+        pages = [run, [{"jobs": [job]}],
+                 [{"artifacts": [{"name": "diffofdiffs-results-1", "expired": False}]}]]
+        with (patch.dict(comment.os.environ, {"GITHUB_REPOSITORY": "test/repo", "RUN_ID": "1"}),
+              patch.object(comment, "gh_api", side_effect=pages),
+              patch.object(comment, "download_results", return_value=artifact),
+              patch.object(comment, "post_comment") as post):
+            status = comment.main()
+        return status, [call.args[2] for call in post.call_args_list]
+
+    def pair_failure(self):
+        return {"previous_branch": "old", "previous_sha": self.old, "fallback": [], "skipped": [],
+                "matches": [{"backport": self.head, "counterpart": self.old, "status": "failed",
+                             "error": "pair failed"}]}
+
+    def test_previous_only_failure_leaves_upstream_result_intact(self):
+        for rebase, error in ((self.pair_failure(), "pair failed"),
+                              ({"previous_branch": "old", "error": "fetch failed"}, "fetch failed")):
+            with self.subTest(error=error):
+                status, (upstream, previous) = self.publish("failure", rebase=rebase)
+                self.assertEqual(status, 1)
+                self.assertIn("No differences found", upstream.splitlines()[0])
+                self.assertNotIn(error, upstream)
+                self.assertIn(error, previous)
+
+    def test_invalid_or_incomplete_rebase_cannot_explain_a_failed_job(self):
+        bad_coverage = self.pair_failure()
+        bad_coverage["matches"][0]["backport"] = self.old
+        cases = [({"previous_branch": "old", "error": "  "}, "empty error message"),
+                 ({"previous_branch": "old", "matches": [{"status": "failed"}]}, "malformed commit ID"),
+                 (bad_coverage, "do not cover the pull request")]
+        for rebase, error in cases:
+            for conclusion in ("success", "failure"):
+                with self.subTest(error=error, conclusion=conclusion):
+                    status, (upstream, previous) = self.publish(conclusion, rebase=rebase)
+                    self.assertEqual(status, 1)
+                    if conclusion == "success":
+                        self.assertIn("No differences found", upstream.splitlines()[0])
+                    else:
+                        self.assertIn("The comparison job ended with failure", upstream)
+                    self.assertIn(error, previous)
+
+    def test_pair_error_does_not_explain_a_cancellation_or_timeout(self):
+        for conclusion in ("cancelled", "timed_out"):
+            with self.subTest(conclusion=conclusion):
+                status, (upstream, previous) = self.publish(conclusion, rebase=self.pair_failure())
+                self.assertEqual(status, 1)
+                self.assertIn(f"The comparison job ended with {conclusion}", upstream)
+                self.assertIn("pair failed", previous)
+
+    def test_wrong_head_or_attempt_cannot_supply_a_second_comment(self):
+        for fields in ({"head_sha": self.old}, {"run_attempt": 2}):
+            with self.subTest(fields=fields):
+                status, (upstream,) = self.publish("failure", rebase=self.pair_failure(), **fields)
+                self.assertEqual(status, 1)
+                self.assertIn("don't belong to this", upstream)
+
+    def test_ordinary_pr_stays_upstream_only(self):
+        status, (upstream,) = self.publish("success")
+        self.assertEqual(status, 0)
+        self.assertIn("No differences found", upstream.splitlines()[0])
+        status, (upstream,) = self.publish("failure")
+        self.assertEqual(status, 1)
+        self.assertIn("The comparison job ended with failure", upstream)
