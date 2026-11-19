@@ -27,7 +27,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 BRANCH_NAME = re.compile(r"[a-zA-Z0-9/_.{}-]+")
 STATUSES = {"matches", "differs", "failed", "no_reference"}
 PREV_STATUSES = {"matches", "differs", "failed"}
-SKIP_KINDS = {"revert-carried", "dropped"}
+SKIP_KINDS = {"revert-carried", "no-match"}
 # Icons for the fallback table's upstream comparisons
 FALLBACK_MARKS = {"matches": " \u2705", "differs": " \u26a0\ufe0f", "failed": " \u274c"}
 
@@ -181,8 +181,14 @@ def checked_rebase(value):
                     raise CommentError("A previous-branch comparison has a malformed status")
                 entry = {"status": item["status"],
                          "backport": checked_sha(item.get("backport")),
-                         "subject": checked_subject(item.get("subject", "")),
-                         "counterpart": checked_sha(item.get("counterpart"))}
+                         "subject": checked_subject(item.get("subject", ""))}
+                # A comparison that could not identify its counterpart
+                # failed: only that failure carries no counterpart, since
+                # the claiming picks one for every other status
+                if item.get("counterpart"):
+                    entry["counterpart"] = checked_sha(item["counterpart"])
+                elif entry["status"] != "failed":
+                    raise CommentError("A previous-branch comparison has no counterpart")
                 if item.get("marker") is not None:
                     if not isinstance(item["marker"], bool):
                         raise CommentError("A previous-branch comparison has a malformed marker flag")
@@ -204,6 +210,13 @@ def checked_rebase(value):
                          "kind": item["kind"]}
             checked.append(entry)
         rebase[key] = checked
+    # A summary that reports results was produced by a fetched previous
+    # branch, whose tip the comment names: one without it did not come
+    # from the producer
+    if (("matches" in rebase or "fallback" in rebase or "skipped" in rebase)
+            and "previous_sha" not in rebase):
+        raise CommentError("The rebase summary reports results without the "
+                           "previous-branch tip it fetched")
     return rebase
 
 
@@ -350,43 +363,58 @@ def render_rebase(summary, rebase, results, links, report, error_chars, limit):
     fallback_unreferenced = [entry for entry in fallback
                              if upstream_status(entry) not in ("matches", "differs",
                                                                "failed")]
-    problem = bool(error or failures or fallback_failures)
+    # A table showing differences needs its inspectable report: the
+    # previous-branch artifact carries both the differing pairs and the
+    # fallback commits that differ from upstream
+    report_missing = bool(differs or fallback_differs) and report is None
+    problem = bool(error or failures or fallback_failures or report_missing)
 
     def backport(entry):
         sha = entry["backport"]
         return f"[`{sha[:12]}`]({links['pr']}/commits/{sha})"
 
     def counterpart(entry):
+        # An unidentified pair carries no counterpart to link
+        if "counterpart" not in entry:
+            return "Unresolved"
         sha = entry["counterpart"]
         return f"[`{sha[:12]}`]({links['repo']}/commit/{sha})"
 
     if error:
         title = "Previous-branch comparison incomplete"
     elif not matches:
-        title = "No backports matched the previous branch"
-    elif failures and not differs:
-        title = f"{len(failures)} of {len(matches)} backports couldn't be compared with the previous branch"
-    elif failures:
-        title = (f"{len(differs)} of {len(matches)} backports differ from the previous branch, "
-                 f"{len(failures)} couldn't be compared")
+        title = "No previous-branch pairs"
     elif differs:
-        title = f"{len(differs)} of {len(matches)} backports differ from the previous branch"
+        count = "1 backport" if len(matches) == 1 else f"{len(differs)} of {len(matches)} backports"
+        verb = "differs" if len(differs) == 1 else "differ"
+        title = f"{count} {verb} from the previous branch"
+        if failures:
+            title += f", {len(failures)} couldn't be compared"
+    elif failures:
+        count = "1 backport" if len(matches) == 1 else f"{len(failures)} of {len(matches)} backports"
+        title = f"{count} couldn't be compared with the previous branch"
     elif len(matches) == 1:
         title = "1 backport matches the previous branch"
     else:
-        title = f"All {len(matches)} backports match the previous branch"
+        title = f"All {len(matches)} paired backports match the previous branch"
+    if not error and fallback_differs:
+        title += (f"; {plural(len(fallback_differs), 'unmatched commit')} "
+                  f"{'differs' if len(fallback_differs) == 1 else 'differ'} from upstream")
     if not error and fallback_failures:
         title += (f", {plural(len(fallback_failures), 'unmatched commit')} couldn't "
                   "be compared with upstream")
-    icon = "\u274c" if problem else "\U0001f50d" if differs else "\u2705"
-    lines = [f"## {icon} Diffofdiffs: {title}", "",
-             "Matched by subject against the previous branch "
-             f"{code_span(rebase['previous_branch'])} (the cherry-pick source named in the "
-             "rebase process): "
-             f"{plural(len(matches), 'backport')} matched, "
-             f"{plural(len(fallback), 'commit')} had no counterpart and "
-             f"{'was' if len(fallback) == 1 else 'were'} compared with "
-             "upstream instead.", ""]
+    icon = ("\u274c" if problem
+            else "\U0001f50d" if differs or fallback_differs else "\u2705")
+    lines = [f"## {icon} Diffofdiffs: {title}", ""]
+    if not error:
+        paired = sum("counterpart" in entry for entry in matches)
+        total = len(matches) + len(fallback)
+        lines += [f"Paired {paired} of {plural(total, 'backport')} with a commit on "
+                  f"{code_span(rebase['previous_branch'])}.", ""]
+        if fallback:
+            lines += [f"{plural(len(fallback), 'commit')} without a counterpart "
+                      f"{'was' if len(fallback) == 1 else 'were'} left to the "
+                      "upstream comparison.", ""]
 
     def report_link():
         if not report:
@@ -400,14 +428,19 @@ def render_rebase(summary, rebase, results, links, report, error_chars, limit):
     if error:
         lines += [code_block(error[:error_chars] or "See the workflow run log."), "",
                   f"See the {run_log}.", ""]
-    elif differs:
-        lines += report_link()
     else:
-        lines += ["No differences were found; no report was generated.", ""]
+        if not matches:
+            lines += ["No backports were compared with the previous branch.", ""]
+        if differs or fallback_differs:
+            lines += report_link()
+        elif identical and not failures:
+            lines += ["No differences were found; no report was generated.", ""]
     if rebase.get("partial"):
-        lines += ["*Compared against the most recent commits of the previous branch: its "
-                  "import tag is missing, so the custom-changes range could not be bounded "
-                  "exactly.*", ""]
+        lines += ["*Compared against the most recent commits of the previous branch: "
+                  "its import tag could not be verified to bound this branch, so the "
+                  "custom-changes range is approximate, and commits it did not pair "
+                  "are not listed because the window may reach beyond the custom "
+                  "changes.*", ""]
     if differs:
         lines += ["| # | Subject | Backport | Previous Branch |", "| ---: | --- | --- | --- |"]
         for number, entry in enumerate(differs[:limit], 1):
@@ -443,11 +476,12 @@ def render_rebase(summary, rebase, results, links, report, error_chars, limit):
         lines.append("")
     if skipped:
         lines.append(f"{plural(len(skipped), 'previous-branch commit')} "
-                      f"{'was' if len(skipped) == 1 else 'were'} not carried into this rebase:")
+                      f"{'has' if len(skipped) == 1 else 'have'} no matching "
+                      "cherry-pick in this rebase:")
         for entry in skipped[:limit]:
             sha = entry["sha"]
             note = ("only its revert is present" if entry["kind"] == "revert-carried"
-                    else "dropped (\u201cskipping unneeded code\u201d)")
+                    else "no matching cherry-pick")
             lines.append(f"- [`{sha[:12]}`]({links['repo']}/commit/{sha}) "
                          f"{code_span(entry['subject'])} \u2014 {note}")
         if len(skipped) > limit:
@@ -463,7 +497,24 @@ def render_rebase(summary, rebase, results, links, report, error_chars, limit):
                   "were matched against it. The upstream comparisons are in "
                   "the standard diffofdiffs comment.", ""]
     elif not fallback:
-        lines += ["Every backport matched the previous branch.", ""]
+        # What CI knows when a pair failed or differed is that every
+        # backport was assigned a counterpart, not that their patches
+        # matched: the matched claim is kept for the runs where every
+        # comparison ran and found no difference. A pair that could not
+        # even be identified was assigned none, so the pairing claim is
+        # kept for the runs where every backport has a counterpart
+        unresolved = [entry for entry in failures
+                      if "counterpart" not in entry]
+        if not matches:
+            lines += ["No backports were listed for comparison.", ""]
+        elif unresolved:
+            lines += [f"{plural(len(unresolved), 'backport')} could not be "
+                      "paired with a previous-branch counterpart.", ""]
+        elif identical == len(matches):
+            lines += ["Every backport matched the previous branch.", ""]
+        else:
+            lines += ["Every backport was paired with a previous-branch "
+                      "counterpart.", ""]
     else:
         # No differences among the fallback commits only means their
         # upstream comparisons matched when every one of them ran: failed
@@ -482,8 +533,9 @@ def render_rebase(summary, rebase, results, links, report, error_chars, limit):
                           f"{'has' if len(fallback_unreferenced) == 1 else 'have'} "
                           "no upstream reference. No report was generated.", ""]
             else:
-                lines += [f"None of the {plural(len(fallback_unreferenced), 'commit')} has "
-                          "an upstream reference, so none were compared with upstream. "
+                lines += [f"{plural(len(fallback), 'unmatched commit')} "
+                          f"{'was' if len(fallback) == 1 else 'were'} not compared "
+                          "with upstream (no upstream reference). "
                           "No report was generated.", ""]
         else:
             lines += ["No differences were found; no report was generated.", ""]
@@ -500,16 +552,27 @@ def render_rebase(summary, rebase, results, links, report, error_chars, limit):
             lines.append(f"| {number} | {code_span(entry['subject'])}{mark} | "
                          f"{backport(entry)} | {upstream} |")
         if len(fallback) > limit:
-            lines.append(f"| ... | {len(fallback) - limit} more in the report | | |")
+            # The report holds only the fallback commits that differ from
+            # upstream; the run log lists every fallback comparison
+            lines.append(f"| ... | {len(fallback) - limit} more in the {run_log} | | |")
         lines.append("")
 
-    previous = f"previous branch {code_span(rebase['previous_branch'])}"
+    # The comparison runs from the pull request's push events: editing the
+    # description alone leaves this comment in place
+    lines.append("Editing the pull request description doesn't rerun this "
+                 "comparison: push a commit or reopen the pull request to "
+                 "regenerate it.")
+    lines.append("")
+    previous = code_span(rebase["previous_branch"])
     if "previous_sha" in rebase:
         sha = rebase["previous_sha"]
-        previous += f" ([`{sha[:12]}`]({links['repo']}/commit/{sha}))"
+        lines += [f"Previous branch at comparison time: {previous} at "
+                  f"[`{sha[:12]}`]({links['repo']}/commit/{sha}).", ""]
+    else:
+        lines += [f"Requested previous branch: {previous}.", ""]
     head, base = summary["head_sha"], summary["base_sha"]
     lines.append(f"Checked PR revision [`{head[:12]}`]({links['pr']}/commits/{head}) "
-                 f"against base [`{base[:12]}`]({links['repo']}/commit/{base}) and {previous}.")
+                 f"against base [`{base[:12]}`]({links['repo']}/commit/{base}).")
     return "\n".join(lines) + "\n", problem
 
 

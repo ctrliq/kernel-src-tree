@@ -8,12 +8,14 @@ backports that differ are embedded in one page with a report selector.
 
 A rolling-release rebase PR ("[RLC-X] Rebase Custom Changes") names the
 previous branch it cherry-picks from. Its commits are additionally
-matched with the commit carrying the same subject on that branch, and
-each pair is compared the same way; commits without a counterpart on
+paired with their sources on that branch by cherry-pick trailer or
+subject. Each pair is compared the same way; commits without a counterpart on
 the previous branch are compared with upstream only. Those outcomes are
 written to comparisons.json under "rebase", and the differing pairs are
 embedded in a second report page.
 """
+from collections import Counter
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -35,6 +37,10 @@ UPSTREAM_LINES = (
 )
 CHERRY_PICK_LINE = re.compile(
     r"[ \t]*\(cherry picked from commit " + REFERENCE + r"\)[ \t]*")
+# The target line a git revert writes into the reverting commit's
+# message, naming the commit it undid
+REVERT_LINE = re.compile(
+    r"This reverts commit " + REFERENCE + r"\.?[ \t]*")
 
 # A rebase PR names the previous branch its changes were cherry-picked
 # from: either with a marker the PR template carries on a line of its
@@ -276,6 +282,151 @@ def fail(result, error):
     result["error"] = str(error)[:4000]
 
 
+def claim_counterparts(repo, binary, results, prev_index):
+    """Claim each PR commit's previous-branch counterpart, or record why
+    none could be identified. Returns ({backport: counterpart},
+    {backport: reason})"""
+    all_prev = [sha for shas in prev_index.values() for sha in shas]
+    if not all_prev:
+        return {}, {}
+
+    @cache
+    def old_reference(sha):
+        return _prev_reference(repo, sha)
+
+    # Git lists the old commits newest first. Walk the new commits in the
+    # same order so a reapply takes the newer of two identical old patches.
+    direct, referenced, by_subject = {}, {}, {}
+    for result in reversed(results):
+        backport = result["backport"]
+        trailers = tuple(_cherry_pick_trailers(repo, backport))
+        if trailers:
+            named = [sha for sha in all_prev if sha.startswith(trailers)]
+            if len(named) == 1:
+                direct[backport] = named
+                continue
+
+        candidates = prev_index.get(result["subject"], [])
+        reference = result.get("reference")
+        same = [sha for sha in candidates if reference and
+                _reference_matches(old_reference(sha), reference, result.get("upstream"))]
+        if same:
+            referenced[backport] = same
+        elif candidates:
+            by_subject[backport] = candidates
+
+    claims, pending = {}, {}
+    available = set(all_prev)
+    for group in (direct, referenced, by_subject):
+        # Two ports of the same upstream commit can carry different patches.
+        # Even a single old commit needs a patch comparison when several PR
+        # commits could claim it. Only an uncontested one-to-one pair can
+        # dispense with the probe.
+        owners = Counter(sha for candidates in group.values() for sha in candidates)
+        for backport, candidates in group.items():
+            remaining = [sha for sha in candidates if sha in available]
+            if not remaining:
+                continue
+            if len(candidates) == 1 and owners[remaining[0]] == 1:
+                counterpart = remaining[0]
+            else:
+                counterpart = _first_reproduced(repo, binary, backport, remaining)
+            if counterpart:
+                claims[backport] = counterpart
+                available.remove(counterpart)
+
+        for backport, candidates in group.items():
+            if backport not in claims:
+                pending[backport] = candidates
+                # Two claims on a specific old commit block a weaker guess.
+                # A shared source with several possible old commits names
+                # none specifically; a later exact patch can still claim one.
+                if len(candidates) == 1:
+                    available.discard(candidates[0])
+
+    paired = set(claims.values())
+    unresolved = {}
+    for backport, candidates in pending.items():
+        unpaired = [sha for sha in candidates if sha not in paired]
+        if unpaired or backport in direct:
+            names = ", ".join(sha[:12] for sha in unpaired or candidates)
+            unresolved[backport] = (
+                "Could not identify a unique previous-branch counterpart "
+                f"for this backport (candidates: {names}).")
+    return claims, unresolved
+
+
+def _first_reproduced(repo, binary, backport, candidates):
+    """Return the newest candidate whose patch the backport reproduces."""
+    report = Path(repo).with_name("report.html")
+    for sha in candidates:
+        report.unlink(missing_ok=True)
+        try:
+            run([binary, "--html", f"--git-tree={repo}", "-o", str(report),
+                 backport, sha], COMPARE_SECONDS)
+        except CompareError:
+            continue  # a probe failure leaves the other candidates to decide
+        if not report.exists() or not report.stat().st_size:
+            return sha
+    return None
+
+
+def _revert_targets(repo, results, prev_shas):
+    """The previous-branch commits the PR's reverts name as what they
+    undid, by the target line a git revert writes"""
+    prev_shas = list(prev_shas)
+    targets = set()
+    for result in results:
+        try:
+            message = run(["git", "-C", repo, "log", "-1", "--format=%B",
+                           result["backport"]], 60)
+        except CompareError:
+            continue
+        for line in message.split("\n"):
+            match = REVERT_LINE.fullmatch(line.rstrip("\r"))
+            if match:
+                named = match[1].lower()
+                candidates = [sha for sha in prev_shas if sha.startswith(named)]
+                if len(candidates) == 1:
+                    targets.add(candidates[0])
+    return targets
+
+
+def _cherry_pick_trailers(repo, sha):
+    """The SHAs a commit's cherry-pick trailers name"""
+    try:
+        message = run(["git", "-C", repo, "log", "-1", "--format=%B", sha], 60)
+    except CompareError:
+        return []
+    return [match[1].lower() for line in message.split("\n")
+            if (match := CHERRY_PICK_LINE.fullmatch(line.rstrip("\r")))]
+
+
+def _prev_reference(repo, sha):
+    """The upstream commit a previous-branch commit names, or "" """
+    try:
+        return upstream_reference(
+            run(["git", "-C", repo, "log", "-1", "--format=%B", sha], 60))
+    except CompareError:
+        return ""
+
+
+def _reference_matches(candidate, reference, upstream):
+    """Whether a previous-branch commit's upstream reference names the
+    same commit as the backport's"""
+    # An unreferenced candidate matches nothing: the empty reference is
+    # a prefix of every SHA
+    if not candidate:
+        return False
+    if upstream:
+        # The backport's reference resolved to the full SHA: both
+        # references abbreviate it, at possibly different lengths
+        return upstream.startswith(candidate)
+    # The upstream commit could not be resolved: compare the references
+    # exactly as the backport named them
+    return candidate == reference
+
+
 def compare(repository, pr_number, pr_commits, head_url, head_sha, repo, binary, reports,
             title="", body="", base_ref=""):
     """Compare every backport, and for a rebase PR each previous-branch
@@ -321,9 +472,9 @@ def compare(repository, pr_number, pr_commits, head_url, head_sha, repo, binary,
                                "refs/prevbranch"], 60)
             for line in listing.splitlines():
                 sha, _, subject = line.partition("|")
-                # The listing is newest first; the newest commit with a
-                # duplicated subject wins
-                prev_index.setdefault(subject, sha)
+                # The listing is newest first; every commit with a
+                # duplicated subject stays a candidate below
+                prev_index.setdefault(subject, []).append(sha)
         except CompareError as error:
             rebase["error"] = str(error)[:4000]
 
@@ -332,10 +483,15 @@ def compare(repository, pr_number, pr_commits, head_url, head_sha, repo, binary,
         result = {"backport": sha, "subject": "", "status": "no_reference"}
         results.append(result)
         try:
-            message = run(["git", "-C", repo, "log", "-1", "--format=%B", sha], 60)
+            # %s folds a wrapped subject into one line the way the
+            # previous-branch index keys do; %B keeps the raw message for
+            # the upstream-reference lookup, and the NUL separates them
+            subject, _, message = run(
+                ["git", "-C", repo, "log", "-1", "--format=%s%x00%B", sha],
+                60).partition("\0")
             # The full subject matches the previous-branch index below;
             # the comment workflow truncates it for display
-            result["subject"] = message.split("\n", 1)[0]
+            result["subject"] = subject
             reference = upstream_reference(message)
             if not reference:
                 continue
@@ -388,20 +544,28 @@ def compare(repository, pr_number, pr_commits, head_url, head_sha, repo, binary,
 
     prev_reports = []
     if rebase is not None and "error" not in rebase:
-        # The commits without a counterpart keep their upstream comparison
-        # as their only reference view; the ones with a counterpart are
-        # compared against the previous branch, where matching the shipped
-        # history matters more than matching upstream
-        counterparts = {result["backport"]: prev_index.get(result["subject"])
-                        for result in results}
+        claims, unresolved = claim_counterparts(repo, binary, results,
+                                                prev_index)
+        carried = set(claims.values())
         entries = []
+        fallback = []
         for result in results:
-            counterpart = counterparts[result["backport"]]
-            if not counterpart:
+            counterpart = claims.get(result["backport"])
+            if counterpart is None:
+                reason = unresolved.get(result["backport"])
+                if reason:
+                    # Saying nothing would overstate the result: the pair
+                    # could not even be identified, let alone compared
+                    entries.append({"backport": result["backport"],
+                                    "subject": result["subject"],
+                                    "status": "failed", "error": reason})
+                else:
+                    fallback.append({"backport": result["backport"],
+                                     "subject": result["subject"]})
                 continue
-            entry = {"backport": result["backport"], "subject": result["subject"],
-                     "counterpart": counterpart}
+            entry = {"backport": result["backport"], "subject": result["subject"]}
             entries.append(entry)
+            entry["counterpart"] = counterpart
             report = Path(repo).with_name("report.html")
             report.unlink(missing_ok=True)
             try:
@@ -433,27 +597,28 @@ def compare(repository, pr_number, pr_commits, head_url, head_sha, repo, binary,
                                       "side": "Previous branch", "counterpart": counterpart,
                                       "html": report.read_text(encoding="utf-8")})
         rebase["matches"] = entries
-        rebase["fallback"] = [{"backport": result["backport"], "subject": result["subject"]}
-                              for result in results
-                              if not counterparts[result["backport"]]]
+        rebase["fallback"] = fallback
         # Fallback backports that differ from upstream belong in the
         # previous-branch report too, so one artifact serves both tables;
         # their comparisons are against upstream and keep that label
-        for result in results:
-            if (counterparts[result["backport"]] is None
-                    and result["status"] == "differs"):
-                prev_reports.append(upstream_reports[result["backport"]])
+        for entry in fallback:
+            report = upstream_reports.get(entry["backport"])
+            if report:
+                prev_reports.append(report)
 
-        # Previous-branch changes no PR commit carries were either replaced
-        # by their revert ("skipping unneeded code") or dropped entirely
-        pr_subjects = {result["subject"] for result in results}
         skipped = []
-        for subject, sha in prev_index.items():
-            if subject in pr_subjects:
-                continue
-            kind = ("revert-carried" if f'Revert "{subject}"' in pr_subjects
-                    else "dropped")
-            skipped.append({"sha": sha, "subject": subject, "kind": kind})
+        # The window can include vendor history. Only an exact range tells us
+        # which unpaired commits belong to the previous branch's custom stack.
+        if not rebase["partial"] and prev_index:
+            revert_targets = _revert_targets(
+                repo, results, (sha for shas in prev_index.values() for sha in shas))
+            for subject, shas in prev_index.items():
+                for sha in shas:
+                    if sha in carried:
+                        continue
+                    kind = ("revert-carried" if sha in revert_targets
+                            else "no-match")
+                    skipped.append({"sha": sha, "subject": subject, "kind": kind})
         rebase["skipped"] = skipped
     return results, rebase, prev_reports
 
@@ -525,6 +690,11 @@ def main():
                 if "error" in entry:
                     failed = True
                     print("              " + entry["error"].replace("\n", "\n              "))
+            # The skipped list is only fully visible here: the comment
+            # workflow truncates it and points the rest here
+            for entry in rebase["skipped"]:
+                print(f"{entry['kind']:>12}  {entry['sha'][:12]}  "
+                      f"(previous branch)  {entry['subject']}")
     if "error" in summary:
         print(f"Comparison incomplete: {summary['error']}", file=sys.stderr)
     return int(failed)
