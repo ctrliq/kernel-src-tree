@@ -1,5 +1,7 @@
 import importlib.util
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 
@@ -42,3 +44,26 @@ class PreviousBranchTest(unittest.TestCase):
             with self.subTest(name=name):
                 body = self.marker.replace("rlc-10/other", name) + "\n" + self.legacy
                 self.assertEqual(compare.previous_branch(self.title, body), "rlc-10/old")
+
+
+class ImportBoundaryTest(unittest.TestCase):
+    def test_tip_at_import_has_no_custom_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            dest = Path(tmp) / "comparison.git"
+            branch = "rlc-10/test"
+
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c",
+                                                "user.email=fixture@example.invalid",
+                                                "-c", "commit.gpgSign=false", *args],
+                                               text=True).strip()
+
+            git("init", "-q", "-b", branch, source)
+            git("-C", source, "commit", "--allow-empty", "-qm", "Vendor import")
+            git("-C", source, "tag", "--no-sign", "-a", "resf_kernel-test", "-m", "Import")
+            sha = git("-C", source, "rev-parse", "HEAD")
+            git("init", "-q", "--bare", dest)
+            self.assertEqual(compare.fetch_previous_branch(dest, source.as_uri(), branch, 1),
+                             (sha, sha, False))
+            self.assertEqual(git("-C", dest, "rev-list", f"{sha}..refs/prevbranch"), "")

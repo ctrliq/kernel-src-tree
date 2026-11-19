@@ -158,32 +158,85 @@ def fetch_previous_branch(repo, url, branch, commits):
     boundary = ""
     if tag and _remote_ref_exists(url, f"refs/tags/resf_kernel-{tag[1]}"):
         try:
+            # The tag names the import commit that bounds the branch's
+            # custom changes; fetching it shallowly resolves the boundary
+            # without pulling the vendor history below it
+            _fetch_tag(repo, url, tag[1], 1)
+            boundary = _tag_commit(repo, tag[1])
+            # A branch whose tip is its own import commit carries no
+            # custom changes: there is nothing above the tag to compare,
+            # and a window fetch would index the vendor history below it
+            if _branch_tip(url, branch) == boundary:
+                run(["git", "-C", repo, "update-ref", "refs/prevbranch",
+                     boundary], 60)
+                return boundary, boundary, False
             # History above the import tag is exactly the branch's custom
             # changes. The exclusion takes the tag by name: the fetch
-            # negotiation rejects a tag object ID here.
+            # negotiation rejects a tag object ID here
             run(["git", "-C", repo, "fetch", "--no-tags",
                  f"--shallow-exclude=resf_kernel-{tag[1]}", url,
                  f"refs/heads/{branch}:refs/prevbranch"], FETCH_SECONDS)
-            # Fetch the tag itself so the import commit it names is
-            # present: it bounds the subject listing below.
-            run(["git", "-C", repo, "fetch", "--no-tags", "--depth=1", url,
-                 f"refs/tags/resf_kernel-{tag[1]}:refs/tags/resf_kernel-{tag[1]}"],
-                FETCH_SECONDS)
-            # The import commit is also the first parent of the oldest
-            # custom change; deepening one generation reconnects the
-            # shallow graft so tree mode can read that parent.
+            # Deepen the branch side rather than the tag: the import
+            # commit is the first parent of the oldest custom change, and
+            # reconnecting the shallow graft from the branch keeps
+            # diff-tree able to read what that first custom commit added
             run(["git", "-C", repo, "fetch", "--no-tags", "--deepen=1", url,
-                 f"refs/tags/resf_kernel-{tag[1]}:refs/tags/resf_kernel-{tag[1]}"],
-                FETCH_SECONDS)
-            boundary = run(["git", "-C", repo, "rev-parse",
-                            f"refs/tags/resf_kernel-{tag[1]}^{{commit}}"], 60).strip()
+                 f"refs/heads/{branch}:refs/prevbranch"], FETCH_SECONDS)
+            # The shallow negotiation does not reject an import tag the
+            # branch's history does not carry: it would fetch history the
+            # tag does not bound, and the range below would count vendor
+            # commits as custom changes. Verify the boundary is an
+            # ancestor of the fetched branch; a tag that is not falls
+            # back to the window, whose listing is bounded by depth
+            if not _is_ancestor(repo, boundary, "refs/prevbranch"):
+                raise CompareError(
+                    f"the import tag resf_kernel-{tag[1]} does not bound "
+                    f"the previous branch {branch}")
             return _previous_tip(repo), boundary, False
         except CompareError:
-            pass  # the import tag is unknown; fall back to the window
+            pass  # the tag does not bound the branch; fall back to the window
+    # The window reaches one generation beyond the commits the subject
+    # listing indexes, so the oldest windowed commit's first parent, which
+    # tree mode reads, is present
     run(["git", "-C", repo, "fetch", "--no-tags",
-         f"--depth={commits + PREV_EXTRA_DEPTH}", url,
+         f"--depth={commits + PREV_EXTRA_DEPTH + 1}", url,
          f"refs/heads/{branch}:refs/prevbranch"], FETCH_SECONDS)
-    return _previous_tip(repo), boundary, True
+    # The window's subject listing is bounded by depth, not by a commit:
+    # a boundary resolved from the tag path the fetch fell back from
+    # does not bound this window — the import can lie outside it, and
+    # the range it bounds would index the window's shallow deepest
+    # commit, whose parent is unavailable. The caller must use the
+    # capped listing, so the boundary reports none
+    return _previous_tip(repo), "", True
+
+
+def _fetch_tag(repo, url, tag, depth):
+    run(["git", "-C", repo, "fetch", "--no-tags", f"--depth={depth}", url,
+         f"refs/tags/resf_kernel-{tag}:refs/tags/resf_kernel-{tag}"],
+        FETCH_SECONDS)
+
+
+def _tag_commit(repo, tag):
+    return run(["git", "-C", repo, "rev-parse",
+                f"refs/tags/resf_kernel-{tag}^{{commit}}"], 60).strip()
+
+
+def _branch_tip(url, branch):
+    """A branch's tip on the remote, or "" when it does not exist"""
+    listing = run(["git", "ls-remote", url, f"refs/heads/{branch}"], 60)
+    tips = dict(reversed(line.split("\t")) for line in listing.splitlines())
+    return tips.get(f"refs/heads/{branch}", "")
+
+
+def _is_ancestor(repo, ancestor, descendant):
+    """Whether one commit is an ancestor of another in the comparison
+    repository"""
+    try:
+        run(["git", "-C", repo, "merge-base", "--is-ancestor", ancestor,
+             descendant], 60)
+        return True
+    except CompareError:
+        return False
 
 
 def _remote_ref_exists(url, ref):
@@ -254,10 +307,18 @@ def compare(repository, pr_number, pr_commits, head_url, head_sha, repo, binary,
             rebase["previous_sha"], boundary, rebase["partial"] = \
                 fetch_previous_branch(repo, f"https://github.com/{repository}.git",
                                       previous, pr_commits)
-            prev_range = (f"{boundary}..refs/prevbranch" if boundary
-                          else "refs/prevbranch")
-            listing = run(["git", "-C", repo, "log", "--format=%H|%s",
-                           prev_range], 60)
+            if boundary:
+                # Exactly the branch's custom changes, bounded by the import
+                listing = run(["git", "-C", repo, "log", "--format=%H|%s",
+                               f"{boundary}..refs/prevbranch"], 60)
+            else:
+                # The fallback window: the fetch reaches one generation
+                # beyond it, so the listing keeps to the window and the
+                # shallow boundary commit stays out of the index while
+                # every windowed commit keeps a readable first parent
+                listing = run(["git", "-C", repo, "log", "--format=%H|%s",
+                               "-n", str(pr_commits + PREV_EXTRA_DEPTH),
+                               "refs/prevbranch"], 60)
             for line in listing.splitlines():
                 sha, _, subject = line.partition("|")
                 # The listing is newest first; the newest commit with a
@@ -339,12 +400,14 @@ def compare(repository, pr_number, pr_commits, head_url, head_sha, repo, binary,
             if not counterpart:
                 continue
             entry = {"backport": result["backport"], "subject": result["subject"],
-                     "counterpart": counterpart,
-                     "marker": marker_commit(repo, counterpart)}
+                     "counterpart": counterpart}
             entries.append(entry)
             report = Path(repo).with_name("report.html")
             report.unlink(missing_ok=True)
             try:
+                # A probe failure is this pair's failure, not a reason to
+                # discard the completed results of the whole comparison
+                entry["marker"] = marker_commit(repo, counterpart)
                 # No backport labels here: the second operand is the
                 # previous branch's commit, and the binary's plain
                 # Commit 1 / Commit 2 captions do not call it upstream
