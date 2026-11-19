@@ -677,6 +677,8 @@ static int i10nm_get_ddr_munits(void)
 			}
 
 			d->imc[i].mbase = mbase;
+			if (res_cfg->type == SPR)
+				skx_set_mc_mapping(d, i, i);
 		}
 	}
 
