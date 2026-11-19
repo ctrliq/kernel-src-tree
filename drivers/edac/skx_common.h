@@ -280,6 +280,10 @@ struct res_config {
 	u8  sca_reg_tolm_width;
 	u32 sca_reg_tohm_offset;
 	u8  sca_reg_tohm_width;
+	u64 ha_base;
+	u32 ha_size;
+	u32 ha_reg_mode_offset;
+	u8  ha_reg_mode_width;
 };
 
 typedef int (*get_dimm_config_f)(struct mem_ctl_info *mci,
