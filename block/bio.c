@@ -1415,8 +1415,28 @@ int bio_iov_iter_get_pages(struct bio *bio, struct iov_iter *iter,
 	} while (!ret && iov_iter_count(iter) && !bio_full(bio, 0));
 
 	if (bio->bi_vcnt)
-		return bio_iov_iter_align_down(bio, iter, len_align_mask);
-	return ret;
+		ret = bio_iov_iter_align_down(bio, iter, len_align_mask);
+	if (ret)
+		return ret;
+
+	/*
+	 * An atomic write is submitted as a single bio, so it has to cover
+	 * the whole iterator or it would be torn.
+	 */
+	if ((bio->bi_opf & REQ_ATOMIC) && iov_iter_count(iter))
+		goto out_release_pages;
+	return 0;
+
+out_release_pages:
+	/*
+	 * Release the pages pinned so far before failing, since this bio won't
+	 * be submitted to release them.
+	 */
+	bio_release_pages(bio, false);
+	bio_clear_flag(bio, BIO_PAGE_PINNED);
+	bio->bi_vcnt = 0;
+	*iter = saved_iter;
+	return -EINVAL;
 }
 
 static void bio_wait_end_io(struct bio *bio)
