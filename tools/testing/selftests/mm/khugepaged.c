@@ -23,7 +23,7 @@
 
 #include "vm_util.h"
 #include "../kselftest.h"
-#include "thp_settings.h"
+#include "hugepage_settings.h"
 
 #define BASE_ADDR ((void *)(1UL << 30))
 static unsigned long hpage_pmd_size;
