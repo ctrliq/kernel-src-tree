@@ -1268,6 +1268,26 @@ out:
 	return ret;
 }
 
+static unsigned int bvec_nr_pages(const struct bio_vec *bv)
+{
+	return (bv->bv_offset + bv->bv_len - 1) / PAGE_SIZE -
+		bv->bv_offset / PAGE_SIZE + 1;
+}
+
+/*
+ * Unpin all pages of a bvec. Unlike a bvec built by
+ * iov_iter_extract_bvecs(), a bvec built through bio_add_page() may span
+ * more than one folio, so unpin the pages one by one instead of by folio.
+ */
+static void bvec_unpin(struct bio_vec *bv)
+{
+	struct page *page = bv->bv_page + bv->bv_offset / PAGE_SIZE;
+	unsigned int i;
+
+	for (i = 0; i < bvec_nr_pages(bv); i++)
+		unpin_user_page(page + i);
+}
+
 /*
  * Aligns the bio size to the len_align_mask, releasing excessive bio vecs that
  * __bio_iov_iter_get_pages may have inserted, and reverts the trimmed length
@@ -1287,11 +1307,29 @@ static int bio_iov_iter_align_down(struct bio *bio, struct iov_iter *iter,
 		struct bio_vec *bv = &bio->bi_io_vec[bio->bi_vcnt - 1];
 
 		if (nbytes < bv->bv_len) {
+			/*
+			 * __bio_release_pages() only unpins the pages still
+			 * covered by the trimmed bv_len. Count the pages
+			 * spanned before and after the trim and unpin the
+			 * difference.
+			 */
+			struct page *page = bv->bv_page + bv->bv_offset / PAGE_SIZE;
+			unsigned int npages = bvec_nr_pages(bv);
+
 			bv->bv_len -= nbytes;
+			npages -= bvec_nr_pages(bv);
+			if (npages && bio_flagged(bio, BIO_PAGE_PINNED)) {
+				page += bvec_nr_pages(bv);
+				do {
+					unpin_user_page(page++);
+				} while (--npages);
+			}
 			break;
 		}
 
-		bio_release_page(bio, bv->bv_page);
+		if (bio_flagged(bio, BIO_PAGE_PINNED))
+			bvec_unpin(bv);
+
 		bio->bi_vcnt--;
 		nbytes -= bv->bv_len;
 	} while (nbytes);
