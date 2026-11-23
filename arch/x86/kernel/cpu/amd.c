@@ -1003,6 +1003,24 @@ static void zenbleed_check(struct cpuinfo_x86 *c)
 	}
 }
 
+/*
+ * Set the Zen2 op-cache bug-fix bit, native only.  This tree has no
+ * X86_FEATURE_ZEN2 uarch dispatch, so gate on the Zen2 family 0x17
+ * model ranges from newer kernels' Zen2 detection.
+ */
+static void zen2_opcache_check(struct cpuinfo_x86 *c)
+{
+	switch (c->x86_model) {
+	case 0x30 ... 0x4f:
+	case 0x60 ... 0x7f:
+	case 0x90 ... 0x91:
+	case 0xa0 ... 0xaf:
+		if (!cpu_has(c, X86_FEATURE_HYPERVISOR))
+			msr_set_bit(MSR_ZEN4_BP_CFG, MSR_ZEN2_BP_CFG_BUG_FIX_BIT);
+		break;
+	}
+}
+
 static void init_amd(struct cpuinfo_x86 *c)
 {
 	early_init_amd(c);
@@ -1032,6 +1050,7 @@ static void init_amd(struct cpuinfo_x86 *c)
 	case 0x12: init_amd_ln(c); break;
 	case 0x15: init_amd_bd(c); break;
 	case 0x17: init_spectral_chicken(c);
+		   zen2_opcache_check(c);
 		   fallthrough;
 	case 0x19: init_amd_zn(c); break;
 	}
