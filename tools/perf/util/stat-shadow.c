@@ -375,6 +375,7 @@ static int prepare_metric(const struct metric_expr *mexp,
 		char *n;
 		double val;
 		int source_count = 0;
+		int aggr_nr = 1;
 
 		if (evsel__is_tool(metric_events[i])) {
 			struct stats *stats;
@@ -443,17 +444,19 @@ static int prepare_metric(const struct metric_expr *mexp,
 				 */
 				val = NAN;
 				source_count = 0;
+				aggr_nr = 0;
 			} else {
 				val = aggr->counts.val;
 				if (!source_count)
 					source_count = evsel__source_count(metric_events[i]);
+				aggr_nr = aggr->nr ?: 1;
 			}
 		}
 		n = strdup(evsel__metric_id(metric_events[i]));
 		if (!n)
 			return -ENOMEM;
 
-		expr__add_id_val_source_count(pctx, n, val, source_count);
+		expr__add_id_val_source_count_aggr_nr(pctx, n, val, source_count, aggr_nr);
 	}
 
 	for (int j = 0; metric_refs && metric_refs[j].metric_name; j++) {
