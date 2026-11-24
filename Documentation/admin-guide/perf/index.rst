@@ -21,5 +21,6 @@ Performance monitor support
    thunderx2-pmu
    alibaba_pmu
    nvidia-tegra241-pmu
+   nvidia-tegra410-pmu
    meson-ddr-pmu
    ampere_cspmu
