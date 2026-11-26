@@ -449,6 +449,7 @@ void startup_kernel(void)
 	read_ipl_report();
 	uv_query_info();
 	sclp_early_read_info();
+	sclp_early_detect_machine_features();
 	setup_boot_command_line();
 	parse_boot_command_line();
 	detect_facilities();
