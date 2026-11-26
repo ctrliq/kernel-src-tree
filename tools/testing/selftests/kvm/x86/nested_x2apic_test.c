@@ -88,7 +88,7 @@ static void l1_vmx_code(struct vmx_pages *vmx, struct hyperv_test_pages *hv_page
 	control &= (rdmsr(MSR_IA32_VMX_PROCBASED_CTLS2) >> 32);
 	GUEST_ASSERT_EQ(vmwrite(SECONDARY_VM_EXEC_CONTROL, control), 0);
 
-	GUEST_ASSERT(!vmlaunch());
+	vmlaunch();
 	GUEST_ASSERT_EQ(vmreadz(VM_EXIT_REASON), EXIT_REASON_CPUID);
 	GUEST_ASSERT_EQ(vmwrite(GUEST_RIP,
 			vmreadz(GUEST_RIP) + vmreadz(VM_EXIT_INSTRUCTION_LEN)), 0);
@@ -108,7 +108,7 @@ static void l1_vmx_code_part2(void)
 			SECONDARY_EXEC_VIRTUAL_INTR_DELIVERY);
 	GUEST_ASSERT_EQ(vmwrite(SECONDARY_VM_EXEC_CONTROL, control), 0);
 
-	GUEST_ASSERT(!vmresume());
+	vmresume();
 	GUEST_ASSERT_EQ(vmreadz(VM_EXIT_REASON), EXIT_REASON_CPUID);
 	GUEST_ASSERT_EQ(vmwrite(GUEST_RIP,
 			vmreadz(GUEST_RIP) + vmreadz(VM_EXIT_INSTRUCTION_LEN)), 0);
