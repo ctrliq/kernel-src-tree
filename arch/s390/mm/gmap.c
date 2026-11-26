@@ -1154,7 +1154,7 @@ int gmap_mprotect_notify(struct gmap *gmap, unsigned long gaddr,
 
 	if ((gaddr & ~PAGE_MASK) || (len & ~PAGE_MASK) || gmap_is_shadow(gmap))
 		return -EINVAL;
-	if (!MACHINE_HAS_ESOP && prot == PROT_READ)
+	if (!machine_has_esop() && prot == PROT_READ)
 		return -EINVAL;
 	mmap_read_lock(gmap->mm);
 	rc = gmap_protect_range(gmap, gaddr, len, prot, GMAP_NOTIFY_MPROT);
