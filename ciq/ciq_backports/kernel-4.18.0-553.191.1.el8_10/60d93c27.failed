@@ -1,0 +1,129 @@
+KVM: SVM: Preserve TLB control (i.e. pending TLB flush) on failed VMRUN
+
+jira KERNEL-1983
+Rebuild_History Non-Buildable kernel-4.18.0-553.191.1.el8_10
+commit-author Sean Christopherson <seanjc@google.com>
+commit 60d93c27859fb3ec5b5a689e24de303f166477d0
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.191.1.el8_10/60d93c27.failed
+
+Don't reset the VMCB's TLB control back to "do nothing" on a failed VMRUN,
+as empirical testing shows that the CPU performs the requested TLB flush if
+and only if VMRUN is successful, i.e. clearing TLB control on a failed
+VMRUN effectively drops a TLB flush.
+
+Explicitly track the need to flush all ASIDs on a per-CPU basis, as the
+ASID reuse condition is tied to the pCPU, not to the vCPU.  As a bonus,
+this also obviates the need to avoid clobbering FLUSH_ALL_ASID with
+TLB_CONTROL_FLUSH_ASID, e.g. in svm_flush_tlb_asid().
+
+Deliberately don't bother saving/restoring the "old" tlb_ctl on failure,
+in quotes because it's not exactly the old tlb_ctl, it's the tlb_ctl from
+after pre_svm_run(), but before updating tlb_ctl for flush_all_asids.  If
+VMRUN fails and TLB_CONTROL_FLUSH_ALL_ASID is forced, then the next
+successful run of the VMCB *may* unnecessarily flush all ASIDs, which
+strictly speaking could result in noisy neighbor issues.  However, the
+fact that new_asid() is already guest-triggerable, because of KVM's flawed
+behavior of clearing the ASID on emulated INIT, means that a guest can
+already trigger a flush of all ASIDs at roughly the same rate.  And once
+KVM stops clobbering the ASID on emulated INIT, *or* assigns a static ASID
+to each vCPU, this flaw goes away.
+
+Fixes: 38e5e92fe8c0 ("KVM: SVM: Implement Flush-By-Asid feature")
+	Cc: stable@vger.kernel.org
+	Reported-by: Stefan Teodorescu <fane@google.com>
+	Suggested-by: Yosry Ahmed <yosry@kernel.org>
+	Cc: Tom Lendacky <thomas.lendacky@amd.com>
+	Cc: Jim Mattson <jmattson@google.com>
+	Signed-off-by: Sean Christopherson <seanjc@google.com>
+Message-ID: <20260904170642.3291466-2-seanjc@google.com>
+	Signed-off-by: Paolo Bonzini <pbonzini@redhat.com>
+(cherry picked from commit 60d93c27859fb3ec5b5a689e24de303f166477d0)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/x86/kvm/svm/svm.c
+#	arch/x86/kvm/svm/svm.h
+diff --cc arch/x86/kvm/svm/svm.c
+index 8cd67a65e16a,afbaaaab84ed..000000000000
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@@ -3883,8 -4527,19 +3882,13 @@@ static fastpath_t svm_vcpu_run(struct k
+  		svm->vmcb->control.asid = svm->asid;
+  		vmcb_mark_dirty(svm->vmcb, VMCB_ASID);
+  	}
++ 	if (this_cpu_ptr(&svm_data)->flush_all_asids) {
++ 		svm->vmcb->control.tlb_ctl = TLB_CONTROL_FLUSH_ALL_ASID;
++ 		vmcb_mark_dirty(svm->vmcb, VMCB_ASID);
++ 	}
++ 
+  	svm->vmcb->save.cr2 = vcpu->arch.cr2;
+  
+ -	if (guest_cpu_cap_has(vcpu, X86_FEATURE_ERAPS) &&
+ -	    kvm_register_is_dirty(vcpu, VCPU_REG_ERAPS))
+ -		svm->vmcb->control.erap_ctl |= ERAP_CONTROL_CLEAR_RAP;
+ -
+ -	svm_fixup_nested_rips(vcpu);
+ -
+  	svm_hv_update_vp_id(svm->vmcb, vcpu);
+  
+  	/*
+@@@ -3963,14 -4615,25 +3967,29 @@@
+  		nested_sync_control_from_vmcb02(svm);
+  
+  		/* Track VMRUNs that have made past consistency checking */
+ -		if (vcpu->arch.nested_run_pending &&
+ -		    !svm_is_vmrun_failure(svm->vmcb->control.exit_code))
+ +		if (svm->nested.nested_run_pending &&
+ +		    svm->vmcb->control.exit_code != SVM_EXIT_ERR)
+                          ++vcpu->stat.nested_run;
+  
+ -		vcpu->arch.nested_run_pending = 0;
+ +		svm->nested.nested_run_pending = 0;
+  	}
+  
+++<<<<<<< HEAD
+ +	svm->vmcb->control.tlb_ctl = TLB_CONTROL_DO_NOTHING;
+++=======
++ 	if (!svm_is_vmrun_failure(svm->vmcb->control.exit_code)) {
++ 		this_cpu_ptr(&svm_data)->flush_all_asids = false;
++ 		svm->vmcb->control.tlb_ctl = TLB_CONTROL_DO_NOTHING;
++ 	}
++ 
++ 	/*
++ 	 * Unconditionally mask off the CLEAR_RAP bit, the AND is just as cheap
++ 	 * as the TEST+Jcc to avoid it.
++ 	 */
++ 	if (cpu_feature_enabled(X86_FEATURE_ERAPS))
++ 		svm->vmcb->control.erap_ctl &= ~ERAP_CONTROL_CLEAR_RAP;
++ 
+++>>>>>>> 60d93c27859f (KVM: SVM: Preserve TLB control (i.e. pending TLB flush) on failed VMRUN)
+  	vmcb_mark_all_clean(svm->vmcb);
+  
+  	/* if exit due to PF check for async PF */
+diff --cc arch/x86/kvm/svm/svm.h
+index c87cb282b306,84f19026d3e8..000000000000
+--- a/arch/x86/kvm/svm/svm.h
++++ b/arch/x86/kvm/svm/svm.h
+@@@ -276,10 -375,12 +276,18 @@@ struct svm_cpu_data 
+  	u32 max_asid;
+  	u32 next_asid;
+  	u32 min_asid;
+ +	struct kvm_ldttss_desc *tss_desc;
+  
+++<<<<<<< HEAD
+ +	struct page *save_area;
+ +	struct vmcb *current_vmcb;
+++=======
++ 	bool flush_all_asids;
++ 	bool bp_spec_reduce_set;
++ 
++ 	struct vmcb *save_area;
++ 	unsigned long save_area_pa;
+++>>>>>>> 60d93c27859f (KVM: SVM: Preserve TLB control (i.e. pending TLB flush) on failed VMRUN)
+  
+  	/* index = sev_asid, value = vmcb pointer */
+  	struct vmcb **sev_vmcbs;
+* Unmerged path arch/x86/kvm/svm/svm.c
+* Unmerged path arch/x86/kvm/svm/svm.h
