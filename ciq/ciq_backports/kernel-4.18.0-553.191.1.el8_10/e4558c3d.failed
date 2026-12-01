@@ -1,0 +1,97 @@
+KVM: x86/mmu: Cap number of parent PTEs per SP at 1000 (the arbitrary rmap limit)
+
+jira KERNEL-1983
+Rebuild_History Non-Buildable kernel-4.18.0-553.191.1.el8_10
+commit-author Sean Christopherson <seanjc@google.com>
+commit e4558c3d7198ed9a0adc3304681f561f4e4d80e1
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.191.1.el8_10/e4558c3d.failed
+
+When potentially reusing a shadow page, zap the shadow page if its number
+of parent PTEs exceeds KVM's (mostly) arbitrary rmap recycling threshold.
+Letting the guest create a (mostly) unbounded number of parent PTEs allows
+the guest to coerce KVM into creating lists containing millions of PTEs,
+effectively bounded only by the maximum number of shadow pages.
+
+Because PTE lists are simple singly linked lists, removal is O(n).  Even
+worse, if a list is constructed just so, teardown can be O(n^2), e.g. if
+SPTEs are built such that zapping child SPTEs always zaps the last entry
+in the list.  To cap things off, all paths that walk PTE lists do so
+while holding mmu_lock, without conditionally rescheduling.
+
+Using a doubly linked list would not address the issue, as removal would
+remain O(n) since KVM still wouldn't know where in the list to remove from.
+Removal could be made O(1) by storing a per-SPTE pointer, but that would
+largely defeat the purpose of reusing SPs, and would penalize well-behaved
+guests, especially for nested TDP where aliasing page tables is uncommon.
+
+So, cap the maximum number of parent PTEs at the rmap limit.  In practice,
+well-behaved guests will likely never run afoul of the limit.  E.g. when
+running Linux as L1 with TDP, the number of parent PTEs for a single SP
+tops out at under 200 (though undoubtedly obscure workloads can push it
+higher).  Deliberately use a "greater than or equal" as opposed to rmap's
+strictly "greater than", as the rmap code checks the threshold immediately
+*after* inserting into the list, i.e. the limit is 1000 for rmaps, KVM just
+very briefly blows past it.
+
+Apply the check to both indirect and direct SPs, because while a fully
+direct MMU naturally limits the number of parent PTEs to '1', direct SPs in
+indirect MMUs have no such constraint.  E.g. if the guest maps a huge PTE
+into many locations in its page tables, and KVM is backing the hugepage
+with a direct SP, i.e. with a series of smaller pages, then KVM could end
+up with a direct SP with many parents.
+
+Note, shadow_mmu_try_split_huge_pages() always restarts the rmap walk or
+bails entirely if it gets to the point where it tries to grab a SP, i.e.
+there is *no* pre-existing bug that would be tripped by zapping a SP and
+thus rmaps when getting a SP.
+
+	Cc: Jim Mattson <jmattson@google.com>
+	Cc: James Houghton <jthoughton@google.com>
+	Cc: Yosry Ahmed <yosry@kernel.org>
+	Cc: David Woodhouse <dwmw2@infradead.org>
+	Cc: stable@vger.kernel.org
+	Reported-by: Stefan Teodorescu <fane@google.com>
+	Signed-off-by: Sean Christopherson <seanjc@google.com>
+Message-ID: <20261027171518.1432557-1-seanjc@google.com>
+	Signed-off-by: Paolo Bonzini <pbonzini@redhat.com>
+(cherry picked from commit e4558c3d7198ed9a0adc3304681f561f4e4d80e1)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/x86/kvm/mmu/mmu.c
+diff --cc arch/x86/kvm/mmu/mmu.c
+index 0365ce6c4074,f4b12d6aef55..000000000000
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@@ -2014,10 -2355,24 +2014,24 @@@ static struct kvm_mmu_page *kvm_mmu_get
+  			continue;
+  		}
+  
+++<<<<<<< HEAD
+++=======
++ 		/*
++ 		 * Note!  Unlike fully direct MMUs, direct SPs in indirect MMUs
++ 		 * can have an arbitrary number of parents, e.g if the guest is
++ 		 * mapping a huge PTE at many points in its page tables.
++ 		 */
++ 		if (pte_list_count(&sp->parent_ptes) >= RMAP_RECYCLE_THRESHOLD) {
++ 			kvm_mmu_prepare_zap_page(kvm, sp, &invalid_list);
++ 			break;
++ 		}
++ 
++ 		/* unsync and write-flooding only apply to indirect SPs. */
+++>>>>>>> e4558c3d7198 (KVM: x86/mmu: Cap number of parent PTEs per SP at 1000 (the arbitrary rmap limit))
+  		if (sp->role.direct)
+ -			goto out;
+ +			goto trace_get_page;
+  
+  		if (sp->unsync) {
+ -			if (KVM_BUG_ON(!vcpu, kvm))
+ -				break;
+ -
+  			/*
+  			 * The page is good, but is stale.  kvm_sync_page does
+  			 * get the latest guest state, but (unlike mmu_unsync_children)
+* Unmerged path arch/x86/kvm/mmu/mmu.c
