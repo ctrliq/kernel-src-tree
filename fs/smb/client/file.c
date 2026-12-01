@@ -683,13 +683,15 @@ static int cifs_do_truncate(const unsigned int xid, struct dentry *dentry)
 	rc = cifs_file_flush(xid, inode, cfile);
 	if (!rc) {
 		if (cfile) {
+			loff_t old_size = i_size_read(inode);
+
 			tcon = tlink_tcon(cfile->tlink);
 			server = tcon->ses->server;
 			rc = server->ops->set_file_size(xid, tcon,
 							cfile, 0, false);
 			if (!rc) {
 				netfs_resize_file(&cinode->netfs, 0);
-				cifs_setsize(inode, 0);
+				cifs_setsize(inode, old_size, 0);
 				cifs_invalidate_cache(inode, 0);
 			}
 		} else {
