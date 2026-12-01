@@ -5248,13 +5248,15 @@ one_more:
 	shdr = (struct smb2_hdr *)buf;
 	next_cmd = le32_to_cpu(shdr->NextCommand);
 	if (next_cmd) {
-		if (next_cmd < MID_HEADER_SIZE(server) ||
+		size_t mid_header_size = HEADER_SIZE(server) - 1 - server->vals->header_preamble_size;
+
+		if (next_cmd < mid_header_size ||
 		    next_cmd > pdu_length ||
-		    pdu_length - next_cmd < MID_HEADER_SIZE(server)) {
-			unsigned int max_next = pdu_length > (unsigned int)MID_HEADER_SIZE(server) ?
-					pdu_length - (unsigned int)MID_HEADER_SIZE(server) : 0;
+		    pdu_length - next_cmd < mid_header_size) {
+			unsigned int max_next = pdu_length > (unsigned int)mid_header_size ?
+					pdu_length - (unsigned int)mid_header_size : 0;
 			cifs_server_dbg(VFS, "invalid NextCommand offset %u out of range [%zu, %u]\n",
-					next_cmd, MID_HEADER_SIZE(server), max_next);
+					next_cmd, mid_header_size, max_next);
 			return -1;
 		}
 		if (next_is_large)

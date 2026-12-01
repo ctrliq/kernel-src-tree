@@ -11214,7 +11214,7 @@ void kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
 	 * bits), i.e. virtualization is disabled.
 	 */
 	if (is_guest_mode(vcpu))
-		kvm_leave_nested(vcpu);
+		kvm_x86_ops.nested_ops->leave_nested(vcpu);
 
 	kvm_lapic_reset(vcpu, init_event);
 

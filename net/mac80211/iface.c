@@ -817,8 +817,9 @@ static void ieee80211_unlist_sdata(struct ieee80211_sub_if_data *sdata)
 	list_for_each_entry(iter, &local->interfaces, list) {
 		if (iter != sdata)
 			continue;
-		guard(mutex)(&local->iflist_mtx);
+		mutex_lock(&local->iflist_mtx);
 		list_del_rcu(&sdata->list);
+		mutex_unlock(&local->iflist_mtx);
 		return;
 	}
 }
