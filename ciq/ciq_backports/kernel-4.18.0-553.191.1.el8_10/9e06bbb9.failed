@@ -1,0 +1,539 @@
+KVM: SVM: Use the active VMCB's MSR bitmap when checking if MSR is intercepted
+
+jira KERNEL-1983
+Rebuild_History Non-Buildable kernel-4.18.0-553.191.1.el8_10
+commit-author Sean Christopherson <seanjc@google.com>
+commit 9e06bbb9ade7cdf28d4a3b5b14e5812881c8df85
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.191.1.el8_10/9e06bbb9.failed
+
+Use the MSR permission bitmap of the active VMCB instead of assuming that
+KVM is always using vmcb02's bitmap when L2 is active, as KVM uses msrpm02
+if and only if L1 wants to intercept MSR accesses, i.e. if and only if KVM
+needs to merge msprm01 with msrpm12.
+
+Don't bother tracking the virtual address of the bitmap that's being used,
+as __va() is cheap on x86, and caching the virtual address would introduce
+yet another source of potentially stale information.
+
+Fixes: b2ac58f90540 ("KVM/SVM: Allow direct access to MSR_IA32_SPEC_CTRL")
+	Cc: stable@vger.kernel.org
+	Reported-by: Stefan Teodorescu <fane@google.com>
+	Signed-off-by: Sean Christopherson <seanjc@google.com>
+Message-ID: <20260826195833.844526-1-seanjc@google.com>
+	Signed-off-by: Paolo Bonzini <pbonzini@redhat.com>
+(cherry picked from commit 9e06bbb9ade7cdf28d4a3b5b14e5812881c8df85)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/x86/kvm/svm/svm.c
+diff --cc arch/x86/kvm/svm/svm.c
+index 8cd67a65e16a,fe0cba4731b2..000000000000
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@@ -646,318 -638,260 +646,338 @@@ free_cpu_data
+  
+  }
+  
+ -static void set_dr_intercepts(struct vcpu_svm *svm)
+ +static int direct_access_msr_slot(u32 msr)
+  {
+ -	struct vmcb *vmcb = svm->vmcb01.ptr;
+ +	u32 i;
+  
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR0_READ);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR1_READ);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR2_READ);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR3_READ);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR4_READ);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR5_READ);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR6_READ);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR0_WRITE);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR1_WRITE);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR2_WRITE);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR3_WRITE);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR4_WRITE);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR5_WRITE);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR6_WRITE);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR7_READ);
+ -	vmcb_set_intercept(&vmcb->control, INTERCEPT_DR7_WRITE);
+ +	for (i = 0; direct_access_msrs[i].index != MSR_INVALID; i++)
+ +		if (direct_access_msrs[i].index == msr)
+ +			return i;
+  
+ -	svm_mark_intercepts_dirty(svm);
+ +	return -ENOENT;
+  }
+  
+++<<<<<<< HEAD
+ +static void set_shadow_msr_intercept(struct kvm_vcpu *vcpu, u32 msr, int read,
+ +				     int write)
+++=======
++ static void clr_dr_intercepts(struct vcpu_svm *svm)
++ {
++ 	struct vmcb *vmcb = svm->vmcb01.ptr;
++ 
++ 	vmcb->control.intercepts[INTERCEPT_DR] = 0;
++ 
++ 	svm_mark_intercepts_dirty(svm);
++ }
++ 
++ static bool msr_write_intercepted(struct vcpu_svm *svm, u32 msr)
++ {
++ 	void *msrpm = __va(__sme_clr(svm->vmcb->control.msrpm_base_pa));
++ 
++ 	return svm_test_msr_bitmap_write(msrpm, msr);
++ }
++ 
++ void svm_set_intercept_for_msr(struct kvm_vcpu *vcpu, u32 msr, int type, bool set)
+++>>>>>>> 9e06bbb9ade7 (KVM: SVM: Use the active VMCB's MSR bitmap when checking if MSR is intercepted)
+  {
+  	struct vcpu_svm *svm = to_svm(vcpu);
+ -	void *msrpm = svm->msrpm;
+ +	int slot = direct_access_msr_slot(msr);
+  
+ -	/* Don't disable interception for MSRs userspace wants to handle. */
+ -	if (type & MSR_TYPE_R) {
+ -		if (!set && kvm_msr_allowed(vcpu, msr, KVM_MSR_FILTER_READ))
+ -			svm_clear_msr_bitmap_read(msrpm, msr);
+ -		else
+ -			svm_set_msr_bitmap_read(msrpm, msr);
+ -	}
+ +	if (slot == -ENOENT)
+ +		return;
+  
+ -	if (type & MSR_TYPE_W) {
+ -		if (!set && kvm_msr_allowed(vcpu, msr, KVM_MSR_FILTER_WRITE))
+ -			svm_clear_msr_bitmap_write(msrpm, msr);
+ -		else
+ -			svm_set_msr_bitmap_write(msrpm, msr);
+ -	}
+ +	/* Set the shadow bitmaps to the desired intercept states */
+ +	if (read)
+ +		set_bit(slot, svm->shadow_msr_intercept.read);
+ +	else
+ +		clear_bit(slot, svm->shadow_msr_intercept.read);
+  
+ -	svm_hv_vmcb_dirty_nested_enlightenments(vcpu);
+ -	svm->nested.force_msr_bitmap_recalc = true;
+ +	if (write)
+ +		set_bit(slot, svm->shadow_msr_intercept.write);
+ +	else
+ +		clear_bit(slot, svm->shadow_msr_intercept.write);
+  }
+  
+ -void *svm_alloc_permissions_map(unsigned long size, gfp_t gfp_mask)
+ +static bool valid_msr_intercept(u32 index)
+  {
+ -	unsigned int order = get_order(size);
+ -	struct page *pages = alloc_pages(gfp_mask, order);
+ -	void *pm;
+ +	return direct_access_msr_slot(index) != -ENOENT;
+ +}
+  
+ -	if (!pages)
+ -		return NULL;
+ +static bool msr_write_intercepted(struct kvm_vcpu *vcpu, u32 msr)
+ +{
+ +	u8 bit_write;
+ +	unsigned long tmp;
+ +	u32 offset;
+ +	u32 *msrpm;
+  
+ -	/*
+ -	 * Set all bits in the permissions map so that all MSR and I/O accesses
+ -	 * are intercepted by default.
+ -	 */
+ -	pm = page_address(pages);
+ -	memset(pm, 0xff, PAGE_SIZE * (1 << order));
+ +	msrpm = is_guest_mode(vcpu) ? to_svm(vcpu)->nested.msrpm:
+ +				      to_svm(vcpu)->msrpm;
+ +
+ +	offset    = svm_msrpm_offset(msr);
+ +	bit_write = 2 * (msr & 0x0f) + 1;
+ +	tmp       = msrpm[offset];
+ +
+ +	BUG_ON(offset == MSR_INVALID);
+  
+ -	return pm;
+ +	return !!test_bit(bit_write,  &tmp);
+  }
+  
+ -static void svm_recalc_lbr_msr_intercepts(struct kvm_vcpu *vcpu)
+ +static void set_msr_interception_bitmap(struct kvm_vcpu *vcpu, u32 *msrpm,
+ +					u32 msr, int read, int write)
+  {
+  	struct vcpu_svm *svm = to_svm(vcpu);
+ -	bool intercept = !(svm->vmcb->control.misc_ctl2 & SVM_MISC2_ENABLE_V_LBR);
+ +	u8 bit_read, bit_write;
+ +	unsigned long tmp;
+ +	u32 offset;
+  
+ -	if (intercept == svm->lbr_msrs_intercepted)
+ -		return;
+ +	/*
+ +	 * If this warning triggers extend the direct_access_msrs list at the
+ +	 * beginning of the file
+ +	 */
+ +	WARN_ON(!valid_msr_intercept(msr));
+ +
+ +	/* Enforce non allowed MSRs to trap */
+ +	if (read && !kvm_msr_allowed(vcpu, msr, KVM_MSR_FILTER_READ))
+ +		read = 0;
+ +
+ +	if (write && !kvm_msr_allowed(vcpu, msr, KVM_MSR_FILTER_WRITE))
+ +		write = 0;
+ +
+ +	offset    = svm_msrpm_offset(msr);
+ +	bit_read  = 2 * (msr & 0x0f);
+ +	bit_write = 2 * (msr & 0x0f) + 1;
+ +	tmp       = msrpm[offset];
+ +
+ +	BUG_ON(offset == MSR_INVALID);
+  
+ -	svm_set_intercept_for_msr(vcpu, MSR_IA32_LASTBRANCHFROMIP, MSR_TYPE_RW, intercept);
+ -	svm_set_intercept_for_msr(vcpu, MSR_IA32_LASTBRANCHTOIP, MSR_TYPE_RW, intercept);
+ -	svm_set_intercept_for_msr(vcpu, MSR_IA32_LASTINTFROMIP, MSR_TYPE_RW, intercept);
+ -	svm_set_intercept_for_msr(vcpu, MSR_IA32_LASTINTTOIP, MSR_TYPE_RW, intercept);
+ +	read  ? clear_bit(bit_read,  &tmp) : set_bit(bit_read,  &tmp);
+ +	write ? clear_bit(bit_write, &tmp) : set_bit(bit_write, &tmp);
+  
+ -	if (is_sev_es_guest(vcpu))
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_DEBUGCTLMSR, MSR_TYPE_RW, intercept);
+ +	msrpm[offset] = tmp;
+  
+ -	svm->lbr_msrs_intercepted = intercept;
+ +	svm_hv_vmcb_dirty_nested_enlightenments(vcpu);
+ +	svm->nested.force_msr_bitmap_recalc = true;
+  }
+  
+ -void svm_vcpu_free_msrpm(void *msrpm)
+ +void set_msr_interception(struct kvm_vcpu *vcpu, u32 *msrpm, u32 msr,
+ +			  int read, int write)
+  {
+ -	__free_pages(virt_to_page(msrpm), get_order(MSRPM_SIZE));
+ +	set_shadow_msr_intercept(vcpu, msr, read, write);
+ +	set_msr_interception_bitmap(vcpu, msrpm, msr, read, write);
+  }
+  
+ -static void svm_recalc_pmu_msr_intercepts(struct kvm_vcpu *vcpu)
+ +u32 *svm_vcpu_alloc_msrpm(void)
+  {
+ -	bool intercept = !kvm_vcpu_has_mediated_pmu(vcpu);
+ -	struct kvm_pmu *pmu = vcpu_to_pmu(vcpu);
+ -	int i;
+ +	unsigned int order = get_order(MSRPM_SIZE);
+ +	struct page *pages = alloc_pages(GFP_KERNEL_ACCOUNT, order);
+ +	u32 *msrpm;
+  
+ -	if (!enable_mediated_pmu)
+ -		return;
+ +	if (!pages)
+ +		return NULL;
+  
+ -	/* Legacy counters are always available for AMD CPUs with a PMU. */
+ -	for (i = 0; i < min(pmu->nr_arch_gp_counters, AMD64_NUM_COUNTERS); i++)
+ -		svm_set_intercept_for_msr(vcpu, MSR_K7_PERFCTR0 + i,
+ -					  MSR_TYPE_RW, intercept);
+ +	msrpm = page_address(pages);
+ +	memset(msrpm, 0xff, PAGE_SIZE * (1 << order));
+  
+ -	intercept |= !guest_cpu_cap_has(vcpu, X86_FEATURE_PERFCTR_CORE);
+ -	for (i = 0; i < pmu->nr_arch_gp_counters; i++)
+ -		svm_set_intercept_for_msr(vcpu, MSR_F15H_PERF_CTR + 2 * i,
+ -					  MSR_TYPE_RW, intercept);
+ +	return msrpm;
+ +}
+  
+ -	for ( ; i < kvm_pmu_cap.num_counters_gp; i++)
+ -		svm_enable_intercept_for_msr(vcpu, MSR_F15H_PERF_CTR + 2 * i,
+ -					     MSR_TYPE_RW);
+ +void svm_vcpu_init_msrpm(struct kvm_vcpu *vcpu, u32 *msrpm)
+ +{
+ +	int i;
+  
+ -	intercept = kvm_need_perf_global_ctrl_intercept(vcpu);
+ -	svm_set_intercept_for_msr(vcpu, MSR_AMD64_PERF_CNTR_GLOBAL_CTL,
+ -				  MSR_TYPE_RW, intercept);
+ -	svm_set_intercept_for_msr(vcpu, MSR_AMD64_PERF_CNTR_GLOBAL_STATUS,
+ -				  MSR_TYPE_RW, intercept);
+ -	svm_set_intercept_for_msr(vcpu, MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_CLR,
+ -				  MSR_TYPE_RW, intercept);
+ -	svm_set_intercept_for_msr(vcpu, MSR_AMD64_PERF_CNTR_GLOBAL_STATUS_SET,
+ -				  MSR_TYPE_RW, intercept);
+ +	for (i = 0; direct_access_msrs[i].index != MSR_INVALID; i++) {
+ +		if (!direct_access_msrs[i].always)
+ +			continue;
+ +		set_msr_interception(vcpu, msrpm, direct_access_msrs[i].index, 1, 1);
+ +	}
+  }
+  
+ -static void svm_recalc_msr_intercepts(struct kvm_vcpu *vcpu)
+ +void svm_set_x2apic_msr_interception(struct vcpu_svm *svm, bool intercept)
+  {
+ -	struct vcpu_svm *svm = to_svm(vcpu);
+ +	int i;
+  
+ -	svm_disable_intercept_for_msr(vcpu, MSR_STAR, MSR_TYPE_RW);
+ -	svm_disable_intercept_for_msr(vcpu, MSR_IA32_SYSENTER_CS, MSR_TYPE_RW);
+ +	if (intercept == svm->x2avic_msrs_intercepted)
+ +		return;
+  
+ -#ifdef CONFIG_X86_64
+ -	svm_disable_intercept_for_msr(vcpu, MSR_GS_BASE, MSR_TYPE_RW);
+ -	svm_disable_intercept_for_msr(vcpu, MSR_FS_BASE, MSR_TYPE_RW);
+ -	svm_disable_intercept_for_msr(vcpu, MSR_KERNEL_GS_BASE, MSR_TYPE_RW);
+ -	svm_disable_intercept_for_msr(vcpu, MSR_LSTAR, MSR_TYPE_RW);
+ -	svm_disable_intercept_for_msr(vcpu, MSR_CSTAR, MSR_TYPE_RW);
+ -	svm_disable_intercept_for_msr(vcpu, MSR_SYSCALL_MASK, MSR_TYPE_RW);
+ -#endif
+ +	if (!x2avic_enabled)
+ +		return;
+  
+ -	if (lbrv)
+ -		svm_recalc_lbr_msr_intercepts(vcpu);
+ +	for (i = 0; i < MAX_DIRECT_ACCESS_MSRS; i++) {
+ +		int index = direct_access_msrs[i].index;
+  
+ -	if (cpu_feature_enabled(X86_FEATURE_IBPB))
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_PRED_CMD, MSR_TYPE_W,
+ -					  !guest_has_pred_cmd_msr(vcpu));
+ +		if ((index < APIC_BASE_MSR) ||
+ +		    (index > APIC_BASE_MSR + 0xff))
+ +			continue;
+ +		set_msr_interception(&svm->vcpu, svm->msrpm, index,
+ +				     !intercept, !intercept);
+ +	}
+  
+ -	if (cpu_feature_enabled(X86_FEATURE_FLUSH_L1D))
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_FLUSH_CMD, MSR_TYPE_W,
+ -					  !guest_cpu_cap_has(vcpu, X86_FEATURE_FLUSH_L1D));
+ +	svm->x2avic_msrs_intercepted = intercept;
+ +}
+  
+ -	/*
+ -	 * Disable interception of SPEC_CTRL if KVM doesn't need to manually
+ -	 * context switch the MSR (SPEC_CTRL is virtualized by the CPU), or if
+ -	 * the guest has a non-zero SPEC_CTRL value, i.e. is likely actively
+ -	 * using SPEC_CTRL.
+ -	 */
+ -	if (cpu_feature_enabled(X86_FEATURE_V_SPEC_CTRL))
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_SPEC_CTRL, MSR_TYPE_RW,
+ -					  !guest_has_spec_ctrl_msr(vcpu));
+ -	else
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_SPEC_CTRL, MSR_TYPE_RW,
+ -					  !svm->spec_ctrl);
+ +void svm_vcpu_free_msrpm(u32 *msrpm)
+ +{
+ +	__free_pages(virt_to_page(msrpm), get_order(MSRPM_SIZE));
+ +}
+ +
+ +static void svm_msr_filter_changed(struct kvm_vcpu *vcpu)
+ +{
+ +	struct vcpu_svm *svm = to_svm(vcpu);
+ +	u32 i;
+  
+  	/*
+ -	 * Intercept SYSENTER_EIP and SYSENTER_ESP when emulating an Intel CPU,
+ -	 * as AMD hardware only store 32 bits, whereas Intel CPUs track 64 bits.
+ +	 * Set intercept permissions for all direct access MSRs again. They
+ +	 * will automatically get filtered through the MSR filter, so we are
+ +	 * back in sync after this.
+  	 */
+ -	svm_set_intercept_for_msr(vcpu, MSR_IA32_SYSENTER_EIP, MSR_TYPE_RW,
+ -				  guest_cpuid_is_intel_compatible(vcpu));
+ -	svm_set_intercept_for_msr(vcpu, MSR_IA32_SYSENTER_ESP, MSR_TYPE_RW,
+ -				  guest_cpuid_is_intel_compatible(vcpu));
+ -
+ -	if (kvm_aperfmperf_in_guest(vcpu->kvm)) {
+ -		svm_disable_intercept_for_msr(vcpu, MSR_IA32_APERF, MSR_TYPE_R);
+ -		svm_disable_intercept_for_msr(vcpu, MSR_IA32_MPERF, MSR_TYPE_R);
+ +	for (i = 0; direct_access_msrs[i].index != MSR_INVALID; i++) {
+ +		u32 msr = direct_access_msrs[i].index;
+ +		u32 read = test_bit(i, svm->shadow_msr_intercept.read);
+ +		u32 write = test_bit(i, svm->shadow_msr_intercept.write);
+ +
+ +		set_msr_interception_bitmap(vcpu, svm->msrpm, msr, read, write);
+  	}
+ +}
+ +
+ +static void add_msr_offset(u32 offset)
+ +{
+ +	int i;
+  
+ -	if (kvm_cpu_cap_has(X86_FEATURE_SHSTK)) {
+ -		bool shstk_enabled = guest_cpu_cap_has(vcpu, X86_FEATURE_SHSTK);
+ +	for (i = 0; i < MSRPM_OFFSETS; ++i) {
+  
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_U_CET, MSR_TYPE_RW, !shstk_enabled);
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_S_CET, MSR_TYPE_RW, !shstk_enabled);
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_PL0_SSP, MSR_TYPE_RW, !shstk_enabled);
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_PL1_SSP, MSR_TYPE_RW, !shstk_enabled);
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_PL2_SSP, MSR_TYPE_RW, !shstk_enabled);
+ -		svm_set_intercept_for_msr(vcpu, MSR_IA32_PL3_SSP, MSR_TYPE_RW, !shstk_enabled);
+ -	}
+ +		/* Offset already in list? */
+ +		if (msrpm_offsets[i] == offset)
+ +			return;
+ +
+ +		/* Slot used by another offset? */
+ +		if (msrpm_offsets[i] != MSR_INVALID)
+ +			continue;
+  
+ -	if (is_sev_es_guest(vcpu))
+ -		sev_es_recalc_msr_intercepts(vcpu);
+ +		/* Add offset to list */
+ +		msrpm_offsets[i] = offset;
+  
+ -	svm_recalc_pmu_msr_intercepts(vcpu);
+ +		return;
+ +	}
+  
+  	/*
+ -	 * x2APIC intercepts are modified on-demand and cannot be filtered by
+ -	 * userspace.
+ +	 * If this BUG triggers the msrpm_offsets table has an overflow. Just
+ +	 * increase MSRPM_OFFSETS in this case.
+  	 */
+ +	BUG();
+  }
+  
+ -static void __svm_enable_lbrv(struct kvm_vcpu *vcpu)
+ +static void init_msrpm_offsets(void)
+  {
+ -	to_svm(vcpu)->vmcb->control.misc_ctl2 |= SVM_MISC2_ENABLE_V_LBR;
+ +	int i;
+ +
+ +	memset(msrpm_offsets, 0xff, sizeof(msrpm_offsets));
+ +
+ +	for (i = 0; direct_access_msrs[i].index != MSR_INVALID; i++) {
+ +		u32 offset;
+ +
+ +		offset = svm_msrpm_offset(direct_access_msrs[i].index);
+ +		BUG_ON(offset == MSR_INVALID);
+ +
+ +		add_msr_offset(offset);
+ +	}
+  }
+  
+ -void svm_enable_lbrv(struct kvm_vcpu *vcpu)
+ +void svm_copy_lbrs(struct vmcb *to_vmcb, struct vmcb *from_vmcb)
+  {
+ -	__svm_enable_lbrv(vcpu);
+ -	svm_recalc_lbr_msr_intercepts(vcpu);
+ +	to_vmcb->save.dbgctl		= from_vmcb->save.dbgctl;
+ +	to_vmcb->save.br_from		= from_vmcb->save.br_from;
+ +	to_vmcb->save.br_to		= from_vmcb->save.br_to;
+ +	to_vmcb->save.last_excp_from	= from_vmcb->save.last_excp_from;
+ +	to_vmcb->save.last_excp_to	= from_vmcb->save.last_excp_to;
+ +
+ +	vmcb_mark_dirty(to_vmcb, VMCB_LBR);
+  }
+  
+ -static void __svm_disable_lbrv(struct kvm_vcpu *vcpu)
+ +static void svm_enable_lbrv(struct kvm_vcpu *vcpu)
+  {
+ -	KVM_BUG_ON(is_sev_es_guest(vcpu), vcpu->kvm);
+ -	to_svm(vcpu)->vmcb->control.misc_ctl2 &= ~SVM_MISC2_ENABLE_V_LBR;
+ +	struct vcpu_svm *svm = to_svm(vcpu);
+ +
+ +	svm->vmcb->control.virt_ext |= LBR_CTL_ENABLE_MASK;
+ +	set_msr_interception(vcpu, svm->msrpm, MSR_IA32_LASTBRANCHFROMIP, 1, 1);
+ +	set_msr_interception(vcpu, svm->msrpm, MSR_IA32_LASTBRANCHTOIP, 1, 1);
+ +	set_msr_interception(vcpu, svm->msrpm, MSR_IA32_LASTINTFROMIP, 1, 1);
+ +	set_msr_interception(vcpu, svm->msrpm, MSR_IA32_LASTINTTOIP, 1, 1);
+ +
+ +	/* Move the LBR msrs to the vmcb02 so that the guest can see them. */
+ +	if (is_guest_mode(vcpu))
+ +		svm_copy_lbrs(svm->vmcb, svm->vmcb01.ptr);
+  }
+  
+ -void svm_update_lbrv(struct kvm_vcpu *vcpu)
+ +static void svm_disable_lbrv(struct kvm_vcpu *vcpu)
+  {
+  	struct vcpu_svm *svm = to_svm(vcpu);
+ -	bool current_enable_lbrv = svm->vmcb->control.misc_ctl2 & SVM_MISC2_ENABLE_V_LBR;
+ -	bool enable_lbrv = (svm->vmcb->save.dbgctl & DEBUGCTLMSR_LBR) ||
+ -			    (is_guest_mode(vcpu) && guest_cpu_cap_has(vcpu, X86_FEATURE_LBRV) &&
+ -			    (svm->nested.ctl.misc_ctl2 & SVM_MISC2_ENABLE_V_LBR));
+  
+ -	if (enable_lbrv && !current_enable_lbrv)
+ -		__svm_enable_lbrv(vcpu);
+ -	else if (!enable_lbrv && current_enable_lbrv)
+ -		__svm_disable_lbrv(vcpu);
+ +	svm->vmcb->control.virt_ext &= ~LBR_CTL_ENABLE_MASK;
+ +	set_msr_interception(vcpu, svm->msrpm, MSR_IA32_LASTBRANCHFROMIP, 0, 0);
+ +	set_msr_interception(vcpu, svm->msrpm, MSR_IA32_LASTBRANCHTOIP, 0, 0);
+ +	set_msr_interception(vcpu, svm->msrpm, MSR_IA32_LASTINTFROMIP, 0, 0);
+ +	set_msr_interception(vcpu, svm->msrpm, MSR_IA32_LASTINTTOIP, 0, 0);
+ +
+ +	/*
+ +	 * Move the LBR msrs back to the vmcb01 to avoid copying them
+ +	 * on nested guest entries.
+ +	 */
+ +	if (is_guest_mode(vcpu))
+ +		svm_copy_lbrs(svm->vmcb01.ptr, svm->vmcb);
+ +}
+  
+ +static int svm_get_lbr_msr(struct vcpu_svm *svm, u32 index)
+ +{
+  	/*
+ -	 * During nested transitions, it is possible that the current VMCB has
+ -	 * LBR_CTL set, but the previous LBR_CTL had it cleared (or vice versa).
+ -	 * In this case, even though LBR_CTL does not need an update, intercepts
+ -	 * do, so always recalculate the intercepts here.
+ +	 * If the LBR virtualization is disabled, the LBR msrs are always
+ +	 * kept in the vmcb01 to avoid copying them on nested guest entries.
+ +	 *
+ +	 * If nested, and the LBR virtualization is enabled/disabled, the msrs
+ +	 * are moved between the vmcb01 and vmcb02 as needed.
+  	 */
+ -	svm_recalc_lbr_msr_intercepts(vcpu);
+ +	struct vmcb *vmcb =
+ +		(svm->vmcb->control.virt_ext & LBR_CTL_ENABLE_MASK) ?
+ +			svm->vmcb : svm->vmcb01.ptr;
+ +
+ +	switch (index) {
+ +	case MSR_IA32_DEBUGCTLMSR:
+ +		return vmcb->save.dbgctl;
+ +	case MSR_IA32_LASTBRANCHFROMIP:
+ +		return vmcb->save.br_from;
+ +	case MSR_IA32_LASTBRANCHTOIP:
+ +		return vmcb->save.br_to;
+ +	case MSR_IA32_LASTINTFROMIP:
+ +		return vmcb->save.last_excp_from;
+ +	case MSR_IA32_LASTINTTOIP:
+ +		return vmcb->save.last_excp_to;
+ +	default:
+ +		KVM_BUG(false, svm->vcpu.kvm,
+ +			"%s: Unknown MSR 0x%x", __func__, index);
+ +		return 0;
+ +	}
+ +}
+ +
+ +void svm_update_lbrv(struct kvm_vcpu *vcpu)
+ +{
+ +	struct vcpu_svm *svm = to_svm(vcpu);
+ +
+ +	bool enable_lbrv = svm_get_lbr_msr(svm, MSR_IA32_DEBUGCTLMSR) &
+ +					   DEBUGCTLMSR_LBR;
+ +
+ +	bool current_enable_lbrv = !!(svm->vmcb->control.virt_ext &
+ +				      LBR_CTL_ENABLE_MASK);
+ +
+ +	if (unlikely(is_guest_mode(vcpu) && svm->lbrv_enabled))
+ +		if (unlikely(svm->nested.ctl.virt_ext & LBR_CTL_ENABLE_MASK))
+ +			enable_lbrv = true;
+ +
+ +	if (enable_lbrv == current_enable_lbrv)
+ +		return;
+ +
+ +	if (enable_lbrv)
+ +		svm_enable_lbrv(vcpu);
+ +	else
+ +		svm_disable_lbrv(vcpu);
+  }
+  
+  void disable_nmi_singlestep(struct vcpu_svm *svm)
+* Unmerged path arch/x86/kvm/svm/svm.c
