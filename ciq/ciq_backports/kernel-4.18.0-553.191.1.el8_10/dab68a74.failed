@@ -1,0 +1,229 @@
+wifi: cfg80211: don't free driver-owned scan requests
+
+jira KERNEL-1983
+cve CVE-2026-98341
+Rebuild_History Non-Buildable kernel-4.18.0-553.191.1.el8_10
+commit-author Johannes Berg <johannes.berg@intel.com>
+commit dab68a74e90b8e07f08ed9deaa5884857a3cfe89
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.191.1.el8_10/dab68a74.failed
+
+When an interface goes down while a scan is running, cfg80211 completes
+the scan towards userspace and frees the scan request. However, the
+driver can be convinced that it owns the request, since the cancellation
+is (intended to be) asynchronous.
+
+The WARN_ON() in the netdev notifier was meant to catch this, but it's
+not actually avoidable, so it triggers and we get a UAF in scan_done().
+
+There doesn't seem to be a great way around it, so just track that the
+driver is still convinced it owns the request, and then just free it on
+completion if it was already cancelled. Also remove the warnings since
+they can trigger in the intended architecture.
+
+Assisted-by: LLM
+Fixes: 4a58e7c38443 ("cfg80211: don't "leak" uncompleted scans")
+	Reported-by: syzbot+189dcafc06865d38178d@syzkaller.appspotmail.com
+Closes: https://syzkaller.appspot.com/bug?extid=189dcafc06865d38178d
+Link: https://patch.msgid.link/20260904165614.375e543228b1.I03cbb5a54cb02d6bba5034286af1ed73aba134d1@changeid
+	Signed-off-by: Johannes Berg <johannes.berg@intel.com>
+(cherry picked from commit dab68a74e90b8e07f08ed9deaa5884857a3cfe89)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	net/wireless/core.c
+#	net/wireless/core.h
+#	net/wireless/rdev-ops.h
+#	net/wireless/scan.c
+diff --cc net/wireless/core.c
+index 06a9a23d5a56,8bb2cbd66b48..000000000000
+--- a/net/wireless/core.c
++++ b/net/wireless/core.c
+@@@ -235,10 -243,9 +235,16 @@@ void cfg80211_stop_p2p_device(struct cf
+  
+  	rdev->opencount--;
+  
+++<<<<<<< HEAD
+ +	if (rdev->scan_req && rdev->scan_req->wdev == wdev) {
+ +		if (WARN_ON(!rdev->scan_req->notified &&
+ +			    (!rdev->int_scan_req ||
+ +			     !rdev->int_scan_req->notified)))
+++=======
++ 	if (rdev->scan_req && rdev->scan_req->req.wdev == wdev) {
++ 		if (!rdev->scan_req->notified &&
++ 		    (!rdev->int_scan_req || !rdev->int_scan_req->notified))
+++>>>>>>> dab68a74e90b (wifi: cfg80211: don't free driver-owned scan requests)
+  			rdev->scan_req->info.aborted = true;
+  		___cfg80211_scan_done(rdev, false);
+  	}
+@@@ -1461,10 -1756,10 +1467,17 @@@ static int cfg80211_netdev_notifier_cal
+  	case NETDEV_DOWN:
+  		wiphy_lock(&rdev->wiphy);
+  		cfg80211_update_iface_num(rdev, wdev->iftype, -1);
+++<<<<<<< HEAD
+ +		if (rdev->scan_req && rdev->scan_req->wdev == wdev) {
+ +			if (WARN_ON(!rdev->scan_req->notified &&
+ +				    (!rdev->int_scan_req ||
+ +				     !rdev->int_scan_req->notified)))
+++=======
++ 		if (rdev->scan_req && rdev->scan_req->req.wdev == wdev) {
++ 			if (!rdev->scan_req->notified &&
++ 			    (!rdev->int_scan_req ||
++ 			     !rdev->int_scan_req->notified))
+++>>>>>>> dab68a74e90b (wifi: cfg80211: don't free driver-owned scan requests)
+  				rdev->scan_req->info.aborted = true;
+  			___cfg80211_scan_done(rdev, false);
+  		}
+diff --cc net/wireless/core.h
+index 7c61752f6d83,a0c2b6ebe31f..000000000000
+--- a/net/wireless/core.h
++++ b/net/wireless/core.h
+@@@ -21,6 -21,23 +21,26 @@@
+  
+  #define WIPHY_IDX_INVALID	-1
+  
+++<<<<<<< HEAD
+++=======
++ struct cfg80211_scan_request_int {
++ 	struct cfg80211_scan_info info;
++ 	bool notified;
++ 	/*
++ 	 * set while the request is handed to the driver, i.e. between
++ 	 * rdev_scan() and cfg80211_scan_done()
++ 	 */
++ 	bool driver_owns;
++ 	/*
++ 	 * set when cfg80211 is done with the request but the driver still
++ 	 * owns it, so that cfg80211_scan_done() knows to just free it
++ 	 */
++ 	bool stale;
++ 	/* must be last - variable members */
++ 	struct cfg80211_scan_request req;
++ };
++ 
+++>>>>>>> dab68a74e90b (wifi: cfg80211: don't free driver-owned scan requests)
+  struct cfg80211_registered_device {
+  	const struct cfg80211_ops *ops;
+  	struct list_head list;
+diff --cc net/wireless/rdev-ops.h
+index 69b508743e57,adcfd0278da3..000000000000
+--- a/net/wireless/rdev-ops.h
++++ b/net/wireless/rdev-ops.h
+@@@ -443,11 -456,18 +443,18 @@@ rdev_set_monitor_channel(struct cfg8021
+  }
+  
+  static inline int rdev_scan(struct cfg80211_registered_device *rdev,
+ -			    struct cfg80211_scan_request_int *request)
+ +			    struct cfg80211_scan_request *request)
+  {
+  	int ret;
+ -
+ -	if (WARN_ON_ONCE(!request->req.n_ssids && request->req.ssids))
+ -		return -EINVAL;
+ -
+  	trace_rdev_scan(&rdev->wiphy, request);
+++<<<<<<< HEAD
+ +	ret = rdev->ops->scan(&rdev->wiphy, request);
+++=======
++ 	request->driver_owns = true;
++ 	ret = rdev->ops->scan(&rdev->wiphy, &request->req);
++ 	if (ret)
++ 		request->driver_owns = false;
+++>>>>>>> dab68a74e90b (wifi: cfg80211: don't free driver-owned scan requests)
+  	trace_rdev_return_int(&rdev->wiphy, ret);
+  	return ret;
+  }
+diff --cc net/wireless/scan.c
+index 96fb6146504e,4fe114f6aee3..000000000000
+--- a/net/wireless/scan.c
++++ b/net/wireless/scan.c
+@@@ -921,18 -1094,41 +921,33 @@@ int cfg80211_scan(struct cfg80211_regis
+  		return -ENOMEM;
+  
+  	*request = *rdev_req;
+ -	request->req.n_channels = n_channels;
+ -
+ -	for (i = idx = 0; i < rdev_req->req.n_channels; i++) {
+ -		if (rdev_req->req.channels[i]->band != NL80211_BAND_6GHZ)
+ -			request->req.channels[idx++] =
+ -				rdev_req->req.channels[i];
+ -	}
+ +	request->n_channels = n_channels;
+  
+ -	rdev_req->req.scan_6ghz = false;
+ -	rdev_req->req.first_part = true;
+ -	err = rdev_scan(rdev, request);
+ -	if (err) {
+ -		kfree(request);
+ -		return err;
+ +	for (i = idx = 0; i < rdev_req->n_channels; i++) {
+ +		if (rdev_req->channels[i]->band != NL80211_BAND_6GHZ)
+ +			request->channels[idx++] = rdev_req->channels[i];
+  	}
+  
+ +	rdev_req->scan_6ghz = false;
+  	rdev->int_scan_req = request;
+ -	return 0;
+ +	return rdev_scan(rdev, request);
+  }
+  
++ /*
++  * Release the scan request, but free it only if the driver is also done,
++  * e.g. mac80211 may cancel it asynchronously and still use it.
++  */
++ static void cfg80211_put_scan_req(struct cfg80211_scan_request_int *req)
++ {
++ 	if (!req)
++ 		return;
++ 
++ 	if (req->driver_owns)
++ 		req->stale = true;
++ 	else
++ 		kfree(req);
++ }
++ 
+  void ___cfg80211_scan_done(struct cfg80211_registered_device *rdev,
+  			   bool send_message)
+  {
+@@@ -1019,13 -1208,28 +1034,31 @@@ void __cfg80211_scan_done(struct work_s
+  void cfg80211_scan_done(struct cfg80211_scan_request *request,
+  			struct cfg80211_scan_info *info)
+  {
+ -	struct cfg80211_scan_request_int *intreq =
+ -		container_of(request, struct cfg80211_scan_request_int, req);
+ -	struct cfg80211_registered_device *rdev = wiphy_to_rdev(request->wiphy);
+ -	struct cfg80211_scan_info old_info = intreq->info;
+ +	struct cfg80211_scan_info old_info = request->info;
+  
+++<<<<<<< HEAD
+ +	trace_cfg80211_scan_done(request, info);
+ +	WARN_ON(request != wiphy_to_rdev(request->wiphy)->scan_req &&
+ +		request != wiphy_to_rdev(request->wiphy)->int_scan_req);
+++=======
++ 	trace_cfg80211_scan_done(intreq, info);
++ 
++ 	intreq->driver_owns = false;
++ 
++ 	if (intreq->stale) {
++ 		/*
++ 		 * The scan is already completed as far as we're concerned,
++ 		 * it was just kept around for the driver - done now, free it.
++ 		 */
++ 		kfree(intreq);
++ 		return;
++ 	}
++ 
++ 	WARN_ON(intreq != rdev->scan_req &&
++ 		intreq != rdev->int_scan_req);
+++>>>>>>> dab68a74e90b (wifi: cfg80211: don't free driver-owned scan requests)
+  
+ -	intreq->info = *info;
+ +	request->info = *info;
+  
+  	/*
+  	 * In case the scan is split, the scan_start_tsf and tsf_bssid should
+* Unmerged path net/wireless/core.c
+* Unmerged path net/wireless/core.h
+* Unmerged path net/wireless/rdev-ops.h
+* Unmerged path net/wireless/scan.c
