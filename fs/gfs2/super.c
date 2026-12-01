@@ -59,7 +59,7 @@ enum evict_behavior {
 void gfs2_jindex_free(struct gfs2_sbd *sdp)
 {
 	struct list_head list;
-	struct gfs2_jdesc *jd;
+	struct gfs2_jdesc *jd, *tmp;
 
 	spin_lock(&sdp->sd_jindex_spin);
 	list_add(&list, &sdp->sd_jindex_list);
@@ -71,8 +71,7 @@ void gfs2_jindex_free(struct gfs2_sbd *sdp)
 	sdp->sd_jdesc = NULL;
 	up_write(&sdp->sd_log_flush_lock);
 
-	while (!list_empty(&list)) {
-		jd = list_first_entry(&list, struct gfs2_jdesc, jd_list);
+	list_for_each_entry_safe(jd, tmp, &list, jd_list) {
 		BUG_ON(jd->jd_log_bio);
 		gfs2_free_journal_extents(jd);
 		list_del(&jd->jd_list);
@@ -323,7 +322,7 @@ static int gfs2_lock_fs_check_clean(struct gfs2_sbd *sdp)
 {
 	struct gfs2_inode *ip;
 	struct gfs2_jdesc *jd;
-	struct lfcc *lfcc;
+	struct lfcc *lfcc, *tmp;
 	LIST_HEAD(list);
 	struct gfs2_log_header_host lh;
 	int error, error2;
@@ -379,8 +378,7 @@ relock_shared:
 	gfs2_assert_withdraw(sdp, !error2);
 
 out:
-	while (!list_empty(&list)) {
-		lfcc = list_first_entry(&list, struct lfcc, list);
+	list_for_each_entry_safe(lfcc, tmp, &list, list) {
 		list_del(&lfcc->list);
 		gfs2_glock_dq_uninit(&lfcc->gh);
 		kfree(lfcc);
@@ -1350,27 +1348,44 @@ static int gfs2_truncate_inode_pages(struct inode *inode)
 	struct gfs2_sbd *sdp = GFS2_SB(inode);
 	struct address_space *mapping = &inode->i_data;
 	bool need_trans = gfs2_is_jdata(ip) && mapping->nrpages;
-	int ret;
+	int ret = 0;
 
 	/*
 	 * Truncating a jdata inode address space may create revokes in
 	 * truncate_inode_pages() -> gfs2_invalidate_folio() -> ... ->
 	 * gfs2_remove_from_journal(), so we need a transaction here.
 	 *
-	 * FIXME: During a withdraw, no new transactions can be created.
-	 * In that case, we skip the truncate, but that doesn't help because
-	 * truncate_inode_pages_final() will then call gfs2_invalidate_folio()
-	 * again, and outside of a transaction.
+	 * During a withdraw, no new transactions can be created.  We still
+	 * take the log flush lock to prevent truncate from racing with
+	 * gfs2_log_flush().
 	 */
 	if (need_trans) {
 		ret = gfs2_trans_begin(sdp, 0, sdp->sd_jdesc->jd_blocks);
 		if (ret)
-			return ret;
+			down_read(&sdp->sd_log_flush_lock);
 	}
 	truncate_inode_pages(mapping, 0);
-	if (need_trans)
-		gfs2_trans_end(sdp);
-	return 0;
+	if (need_trans) {
+		if (ret)
+			up_read(&sdp->sd_log_flush_lock);
+		else
+			gfs2_trans_end(sdp);
+	}
+	return ret;
+}
+
+static void gfs2_truncate_inode_pages_final(struct inode *inode)
+{
+	struct gfs2_inode *ip = GFS2_I(inode);
+	struct gfs2_sbd *sdp = GFS2_SB(inode);
+	struct address_space *mapping = &inode->i_data;
+	bool need_lock = gfs2_is_jdata(ip) && mapping->nrpages;
+
+	if (need_lock)
+		down_read(&sdp->sd_log_flush_lock);
+	truncate_inode_pages_final(mapping);
+	if (need_lock)
+		up_read(&sdp->sd_log_flush_lock);
 }
 
 /*
@@ -1409,10 +1424,8 @@ static int evict_linked_inode(struct inode *inode, struct gfs2_holder *gh)
 
 clean:
 	ret = gfs2_truncate_inode_pages(inode);
-	if (ret)
-		return ret;
 	truncate_inode_pages(metamapping, 0);
-	return 0;
+	return ret;
 }
 
 /**
@@ -1483,7 +1496,7 @@ static void gfs2_evict_inode(struct inode *inode)
 out:
 	if (gfs2_holder_initialized(&gh))
 		gfs2_glock_dq_uninit(&gh);
-	truncate_inode_pages_final(&inode->i_data);
+	gfs2_truncate_inode_pages_final(inode);
 	if (ip->i_qadata)
 		gfs2_assert_warn(sdp, ip->i_qadata->qa_ref == 0);
 	gfs2_rs_deltree(&ip->i_res);

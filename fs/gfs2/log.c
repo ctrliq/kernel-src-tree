@@ -64,23 +64,37 @@ unsigned int gfs2_struct2blk(struct gfs2_sbd *sdp, unsigned int nstruct)
 }
 
 /**
- * gfs2_remove_from_ail - Remove an entry from the ail lists, updating counters
+ * __gfs2_remove_from_ail - Remove an entry from the ail lists
  * @bd: The gfs2_bufdata to remove
  *
  * The ail lock _must_ be held when calling this function
  *
  */
 
-static void gfs2_remove_from_ail(struct gfs2_bufdata *bd)
+static void __gfs2_remove_from_ail(struct gfs2_bufdata *bd)
 {
 	struct gfs2_glock *gl = bd->bd_gl;
 
 	bd->bd_tr = NULL;
 	list_del_init(&bd->bd_ail_st_list);
 	list_del_init(&bd->bd_ail_gl_list);
-	if (atomic_dec_and_test(&gl->gl_ail_count))
-		gfs2_glock_put_async(gl);
+	atomic_dec(&gl->gl_ail_count);
 	brelse(bd->bd_bh);
+}
+
+static void gfs2_remove_from_ail(struct gfs2_bufdata *bd)
+{
+	__gfs2_remove_from_ail(bd);
+	if (list_empty(&bd->bd_list)) {
+		struct gfs2_glock *gl = bd->bd_gl;
+
+		/*
+		 * bd is not part of a uncommitted transaction, and it is still
+		 * attached to its bh.
+		 */
+		if (atomic_dec_and_test(&gl->gl_bufdata_count))
+			gfs2_glock_put_async(gl);
+	}
 }
 
 static int __gfs2_writepage(struct folio *folio, struct writeback_control *wbc,
@@ -202,7 +216,6 @@ static void dump_ail_list(struct gfs2_sbd *sdp)
 
 void gfs2_ail1_flush(struct gfs2_sbd *sdp, struct writeback_control *wbc)
 {
-	struct list_head *head = &sdp->sd_ail1_list;
 	struct gfs2_trans *tr;
 	struct blk_plug plug;
 	int ret;
@@ -219,7 +232,7 @@ restart:
 		dump_ail_list(sdp);
 		goto out;
 	}
-	list_for_each_entry_reverse(tr, head, tr_list) {
+	list_for_each_entry_reverse(tr, &sdp->sd_ail1_list, tr_list) {
 		if (wbc->nr_to_write <= 0)
 			break;
 		ret = gfs2_ail1_start_one(sdp, wbc, tr, &plug);
@@ -285,11 +298,9 @@ static void gfs2_log_update_head(struct gfs2_sbd *sdp)
 static void gfs2_ail_empty_tr(struct gfs2_sbd *sdp, struct gfs2_trans *tr,
 			      struct list_head *head)
 {
-	struct gfs2_bufdata *bd;
+	struct gfs2_bufdata *bd, *tmp;
 
-	while (!list_empty(head)) {
-		bd = list_first_entry(head, struct gfs2_bufdata,
-				      bd_ail_st_list);
+	list_for_each_entry_safe(bd, tmp, head, bd_ail_st_list) {
 		gfs2_assert(sdp, bd->bd_tr == tr);
 		gfs2_remove_from_ail(bd);
 	}
@@ -409,18 +420,17 @@ static void __ail2_empty(struct gfs2_sbd *sdp, struct gfs2_trans *tr)
 
 static void ail2_empty(struct gfs2_sbd *sdp, unsigned int new_tail)
 {
-	struct list_head *ail2_list = &sdp->sd_ail2_list;
 	unsigned int old_tail = sdp->sd_log_tail;
 	struct gfs2_trans *tr, *safe;
 
 	spin_lock(&sdp->sd_ail_lock);
 	if (old_tail <= new_tail) {
-		list_for_each_entry_safe(tr, safe, ail2_list, tr_list) {
+		list_for_each_entry_safe(tr, safe, &sdp->sd_ail2_list, tr_list) {
 			if (old_tail <= tr->tr_first && tr->tr_first < new_tail)
 				__ail2_empty(sdp, tr);
 		}
 	} else {
-		list_for_each_entry_safe(tr, safe, ail2_list, tr_list) {
+		list_for_each_entry_safe(tr, safe, &sdp->sd_ail2_list, tr_list) {
 			if (old_tail <= tr->tr_first || tr->tr_first < new_tail)
 				__ail2_empty(sdp, tr);
 		}
@@ -772,22 +782,25 @@ void gfs2_add_revoke(struct gfs2_sbd *sdp, struct gfs2_bufdata *bd)
 	struct gfs2_glock *gl = bd->bd_gl;
 
 	sdp->sd_log_num_revoke++;
-	if (atomic_inc_return(&gl->gl_revokes) == 1)
-		gfs2_glock_hold(gl);
+	atomic_inc(&gl->gl_revokes);
 	bh->b_private = NULL;
 	bd->bd_blkno = bh->b_blocknr;
-	gfs2_remove_from_ail(bd); /* drops ref on bh */
+	__gfs2_remove_from_ail(bd); /* drops ref on bh */
 	bd->bd_bh = NULL;
 	set_bit(GLF_LFLUSH, &gl->gl_flags);
 	list_add(&bd->bd_list, &sdp->sd_log_revokes);
 }
 
-void gfs2_glock_remove_revoke(struct gfs2_glock *gl)
+void gfs2_glock_remove_revoke(struct gfs2_bufdata *bd)
 {
-	if (atomic_dec_and_test(&gl->gl_revokes)) {
+	struct gfs2_glock *gl = bd->bd_gl;
+
+	list_del_init(&bd->bd_list);
+	if (atomic_dec_and_test(&gl->gl_revokes))
 		clear_bit(GLF_LFLUSH, &gl->gl_flags);
+	if (atomic_dec_and_test(&gl->gl_bufdata_count))
 		gfs2_glock_put_async(gl);
-	}
+	kmem_cache_free(gfs2_bufdata_cachep, bd);
 }
 
 /**
@@ -935,7 +948,7 @@ static void log_write_header(struct gfs2_sbd *sdp, u32 flags)
  */
 void gfs2_ail_drain(struct gfs2_sbd *sdp)
 {
-	struct gfs2_trans *tr;
+	struct gfs2_trans *tr, *tmp;
 
 	spin_lock(&sdp->sd_ail_lock);
 	/*
@@ -945,17 +958,13 @@ void gfs2_ail_drain(struct gfs2_sbd *sdp)
 	 * before revokes are sent for that block. Items on the sd_ail2_list
 	 * should have already gotten beyond that point, so no need.
 	 */
-	while (!list_empty(&sdp->sd_ail1_list)) {
-		tr = list_first_entry(&sdp->sd_ail1_list, struct gfs2_trans,
-				      tr_list);
+	list_for_each_entry_safe(tr, tmp, &sdp->sd_ail1_list, tr_list) {
 		gfs2_ail_empty_tr(sdp, tr, &tr->tr_ail1_list);
 		gfs2_ail_empty_tr(sdp, tr, &tr->tr_ail2_list);
 		list_del(&tr->tr_list);
 		gfs2_trans_free(sdp, tr);
 	}
-	while (!list_empty(&sdp->sd_ail2_list)) {
-		tr = list_first_entry(&sdp->sd_ail2_list, struct gfs2_trans,
-				      tr_list);
+	list_for_each_entry_safe(tr, tmp, &sdp->sd_ail2_list, tr_list) {
 		gfs2_ail_empty_tr(sdp, tr, &tr->tr_ail2_list);
 		list_del(&tr->tr_list);
 		gfs2_trans_free(sdp, tr);
@@ -989,33 +998,37 @@ static void empty_ail1_list(struct gfs2_sbd *sdp)
 	}
 }
 
-static void gfs2_trans_drain_list(struct list_head *list)
+static void gfs2_trans_drain_list(struct gfs2_sbd *sdp, struct list_head *list)
 {
-	struct gfs2_bufdata *bd;
+	struct gfs2_bufdata *bd, *tmp;
 
-	while (!list_empty(list)) {
-		bd = list_first_entry(list, struct gfs2_bufdata, bd_list);
+	list_for_each_entry_safe(bd, tmp, list, bd_list) {
+		struct buffer_head *bh = bd->bd_bh;
+
+		WARN_ON_ONCE(!buffer_pinned(bh));
+		clear_buffer_pinned(bh);
+		trace_gfs2_pin(bd, 0);
+		atomic_dec(&sdp->sd_log_pinned);
 		list_del_init(&bd->bd_list);
-		if (!list_empty(&bd->bd_ail_st_list))
-			gfs2_remove_from_ail(bd);
-		kmem_cache_free(gfs2_bufdata_cachep, bd);
+		brelse(bh);
 	}
 }
 
 /**
  * gfs2_trans_drain - drain the buf and databuf queue for a failed transaction
+ * @sdp: the filesystem
  * @tr: the transaction to drain
  *
  * When this is called, we're taking an error exit for a log write that failed
  * but since we bypassed the after_commit functions, we need to remove the
  * items from the buf and databuf queue.
  */
-static void gfs2_trans_drain(struct gfs2_trans *tr)
+static void gfs2_trans_drain(struct gfs2_sbd *sdp, struct gfs2_trans *tr)
 {
 	if (!tr)
 		return;
-	gfs2_trans_drain_list(&tr->tr_buf);
-	gfs2_trans_drain_list(&tr->tr_databuf);
+	gfs2_trans_drain_list(sdp, &tr->tr_buf);
+	gfs2_trans_drain_list(sdp, &tr->tr_databuf);
 }
 
 void gfs2_remove_from_journal(struct buffer_head *bh, int meta)
@@ -1030,18 +1043,27 @@ void gfs2_remove_from_journal(struct buffer_head *bh, int meta)
 		trace_gfs2_pin(bd, 0);
 		atomic_dec(&sdp->sd_log_pinned);
 		list_del_init(&bd->bd_list);
-		if (meta == REMOVE_META)
-			tr->tr_num_buf_rm++;
-		else
-			tr->tr_num_databuf_rm++;
-		set_bit(TR_TOUCHED, &tr->tr_flags);
+		if (tr) {
+			if (meta == REMOVE_META)
+				tr->tr_num_buf_rm++;
+			else
+				tr->tr_num_databuf_rm++;
+			set_bit(TR_TOUCHED, &tr->tr_flags);
+		}
 		was_pinned = 1;
 		brelse(bh);
 	}
 	if (bd) {
 		if (bd->bd_tr) {
-			gfs2_trans_add_revoke(sdp, bd);
+			if (tr)
+				gfs2_trans_add_revoke(sdp, bd);
+			else
+				 gfs2_remove_from_ail(bd);
 		} else if (was_pinned) {
+			struct gfs2_glock *gl = bd->bd_gl;
+
+			if (atomic_dec_and_test(&gl->gl_bufdata_count))
+				gfs2_glock_put_async(gl);
 			bh->b_private = NULL;
 			kmem_cache_free(gfs2_bufdata_cachep, bd);
 		} else if (!list_empty(&bd->bd_ail_st_list) &&
@@ -1054,14 +1076,15 @@ void gfs2_remove_from_journal(struct buffer_head *bh, int meta)
 }
 
 /**
- * gfs2_log_flush - flush incore transaction(s)
+ * __gfs2_log_flush - flush incore transaction(s)
  * @sdp: The filesystem
  * @gl: The glock structure to flush.  If NULL, flush the whole incore log
  * @flags: The log header flags: GFS2_LOG_HEAD_FLUSH_* and debug flags
  *
  */
 
-void gfs2_log_flush(struct gfs2_sbd *sdp, struct gfs2_glock *gl, u32 flags)
+static void __gfs2_log_flush(struct gfs2_sbd *sdp, struct gfs2_glock *gl,
+			     u32 flags)
 {
 	struct gfs2_trans *tr = NULL;
 	unsigned int reserved_blocks = 0, used_blocks = 0;
@@ -1069,7 +1092,6 @@ void gfs2_log_flush(struct gfs2_sbd *sdp, struct gfs2_glock *gl, u32 flags)
 	unsigned int first_log_head;
 	unsigned int reserved_revokes = 0;
 
-	down_write(&sdp->sd_log_flush_lock);
 	trace_gfs2_log_flush(sdp, 1, flags);
 
 repeat:
@@ -1181,13 +1203,16 @@ out:
 		gfs2_assert_withdraw(sdp, used_blocks < reserved_blocks);
 		gfs2_log_release(sdp, reserved_blocks - used_blocks);
 	}
-	up_write(&sdp->sd_log_flush_lock);
 	gfs2_trans_free(sdp, tr);
 	trace_gfs2_log_flush(sdp, 0, flags);
 	return;
 
 out_withdraw:
-	gfs2_trans_drain(tr);
+	if (sdp->sd_jdesc->jd_log_bio) {
+		bio_io_error(sdp->sd_jdesc->jd_log_bio);
+		sdp->sd_jdesc->jd_log_bio = NULL;
+	}
+	gfs2_trans_drain(sdp, tr);
 	/**
 	 * If the tr_list is empty, we're withdrawing during a log
 	 * flush that targets a transaction, but the transaction was
@@ -1200,6 +1225,13 @@ out_withdraw:
 	spin_unlock(&sdp->sd_ail_lock);
 	tr = NULL;
 	goto out_end;
+}
+
+void gfs2_log_flush(struct gfs2_sbd *sdp, struct gfs2_glock *gl, u32 flags)
+{
+	down_write(&sdp->sd_log_flush_lock);
+	__gfs2_log_flush(sdp, gl, flags);
+	up_write(&sdp->sd_log_flush_lock);
 }
 
 /**
@@ -1334,19 +1366,25 @@ int gfs2_logd(void *data)
 			break;
 
 		if (gfs2_jrnl_flush_reqd(sdp) || t == 0) {
+			down_write(&sdp->sd_log_flush_lock);
 			gfs2_ail1_empty(sdp, 0);
-			gfs2_log_flush(sdp, NULL, GFS2_LOG_HEAD_FLUSH_NORMAL |
-						  GFS2_LFC_LOGD_JFLUSH_REQD);
+			__gfs2_log_flush(sdp, NULL,
+					 GFS2_LOG_HEAD_FLUSH_NORMAL |
+					 GFS2_LFC_LOGD_JFLUSH_REQD);
+			up_write(&sdp->sd_log_flush_lock);
 		}
 
 		if (test_bit(SDF_FORCE_AIL_FLUSH, &sdp->sd_flags) ||
 		    gfs2_ail_flush_reqd(sdp)) {
 			clear_bit(SDF_FORCE_AIL_FLUSH, &sdp->sd_flags);
+			down_write(&sdp->sd_log_flush_lock);
 			gfs2_ail1_start(sdp);
 			gfs2_ail1_wait(sdp);
 			gfs2_ail1_empty(sdp, 0);
-			gfs2_log_flush(sdp, NULL, GFS2_LOG_HEAD_FLUSH_NORMAL |
-						  GFS2_LFC_LOGD_AIL_FLUSH_REQD);
+			__gfs2_log_flush(sdp, NULL,
+					 GFS2_LOG_HEAD_FLUSH_NORMAL |
+					 GFS2_LFC_LOGD_AIL_FLUSH_REQD);
+			up_write(&sdp->sd_log_flush_lock);
 		}
 
 		t = gfs2_tune_get(sdp, gt_logd_secs) * HZ;
