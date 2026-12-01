@@ -10313,8 +10313,20 @@ static void dytc_profile_refresh(void)
 		return;
 
 	perfmode = (output >> DYTC_GET_MODE_BIT) & 0xF;
-	convert_dytc_to_profile(perfmode, &profile);
+	err = convert_dytc_to_profile(perfmode, &profile);
+	if (err)
+		return;
+
 	if (profile != dytc_current_profile) {
+		/*
+		 * dytc_profile_set() already gates on dytc_profile_available.
+		 * refresh() must too: pre-MR platform_profile_notify() was a
+		 * no-op with no registered profile, but post-MR
+		 * notify(tpacpi_pprof) is not safe with a NULL/invalid pointer
+		 * (e.g. TP_HKEY_EV_THM_CSM_COMPLETED before/without register).
+		 */
+		if (!dytc_profile_available || IS_ERR_OR_NULL(tpacpi_pprof))
+			return;
 		dytc_current_profile = profile;
 		platform_profile_notify(tpacpi_pprof);
 	}
@@ -10375,10 +10387,15 @@ static int tpacpi_dytc_profile_init(struct ibm_init_struct *iibm)
 
 static void dytc_profile_exit(void)
 {
-	if (!IS_ERR_OR_NULL(tpacpi_pprof))
+	/*
+	 * Clear the RHEL availability gate first so set/refresh stop using
+	 * the profile while teardown runs, then remove, then drop the pointer.
+	 */
+	dytc_profile_available = false;
+	if (!IS_ERR_OR_NULL(tpacpi_pprof)) {
 		platform_profile_remove(tpacpi_pprof);
-	if (dytc_profile_available)
-		dytc_profile_available = false;
+		tpacpi_pprof = NULL;
+	}
 }
 
 static struct ibm_struct  dytc_profile_driver_data = {
