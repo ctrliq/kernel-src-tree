@@ -1,0 +1,117 @@
+x86/mm: Drop unnecessary PMD page copy when freeing
+
+jira KERNEL-1996
+cve CVE-2026-98939
+Rebuild_History Non-Buildable kernel-6.12.0-264.22.1.el10_3
+commit-author Mikhail Gavrilov <mikhail.v.gavrilov@gmail.com>
+commit e3ee38c1bc0b11a8d3e63dce7050759b61864286
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.22.1.el10_3/e3ee38c1.failed
+
+On a box with a discrete GPU, lockdep reports a possible deadlock as
+soon as kswapd shrinks the TTM page pool. The immediate cause is an
+x86 commit that added an mmap_read_lock() to kernel page protection
+munging code.
+
+The huge vmap code holds the same lock over a GFP_KERNEL allocation,
+which is a no-no now that reclaim can take it. That allocation is in a
+page table *free* path and ends up being for dubious purposes[1].
+Basically, it tries to avoid hardware setting Accessed=1 in page table
+entries that are unreachable by the hardware, a non-issue.
+
+Remove the PMD copy. Detach the original PMD page at the PUD, flush
+the mid-level caches, and free the PTE tables straight from the
+detached PMD page. With no allocation left, the locking issue is gone.
+
+Lockdep splat/analysis:
+
+  WARNING: possible circular locking dependency detected
+  7.3.0-rc3-f6e7b42bf05b+ #183 Tainted: G     U
+  ------------------------------------------------------
+  kswapd0/269 is trying to acquire lock:
+  ((init_mm).mmap_lock){++++}-{4:4}, at: change_page_attr_set_clr+0x29a/0x4a0
+  but task is already holding lock:
+  (pool_shrink_rwsem){.+.+}-{4:4}, at: ttm_pool_shrink+0xb2/0x330 [ttm]
+  Chain exists of:
+    (init_mm).mmap_lock --> fs_reclaim --> pool_shrink_rwsem
+
+The cycle is built from three edges:
+
+  1) pool_shrink_rwsem -> (init_mm).mmap_lock
+
+     The TTM shrinker restores the caching attribute of every page it
+     frees, while holding pool_shrink_rwsem:
+
+       ttm_pool_shrink()
+       -> ttm_pool_dispose_list()
+       -> ttm_pool_free_page()
+       -> set_pages_wb()
+       -> change_page_attr_set_clr()   [ init_mm mmap read lock ]
+
+  2) fs_reclaim -> pool_shrink_rwsem
+
+     The same shrinker, called from reclaim.
+
+  3) (init_mm).mmap_lock -> fs_reclaim
+
+     ioremap() installing a huge PUD mapping over an existing PMD table:
+
+       ioremap_page_range()
+       -> vmap_range_noflush()
+       -> vmap_try_huge_pud()          [ init_mm mmap read lock ]
+       -> pud_free_pmd_page()
+       -> __get_free_page(GFP_KERNEL)  [ enters reclaim ]
+
+[ dhansen: Lots of changelog munging/trimming and merged comments from my
+	   version of the fix. ]
+
+Fixes: d5d8b8662e6e ("x86/mm/pat: Acquire init_mm read lock on attribute changes to avoid UAF")
+	Suggested-by: Pedro Falcato <pfalcato@suse.de>
+	Signed-off-by: Mikhail Gavrilov <mikhail.v.gavrilov@gmail.com>
+	Signed-off-by: Dave Hansen <dave.hansen@linux.intel.com>
+	Reviewed-by: Pedro Falcato <pfalcato@suse.de>
+Link: https://lore.kernel.org/20260916062222.27347-1-mikhail.v.gavrilov@gmail.com
+Link: https://lore.kernel.org/all/e11449f0-d9ad-4d1b-ab21-2be7d71fe335@intel.com/ [1]
+Link: https://patch.msgid.link/20260923223116.20090-1-mikhail.v.gavrilov@gmail.com
+	Cc: stable@vger.kernel.org
+(cherry picked from commit e3ee38c1bc0b11a8d3e63dce7050759b61864286)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/x86/mm/pgtable.c
+diff --cc arch/x86/mm/pgtable.c
+index ddf248c3ee7d,4a105f283cfb..000000000000
+--- a/arch/x86/mm/pgtable.c
++++ b/arch/x86/mm/pgtable.c
+@@@ -728,8 -713,8 +724,13 @@@ int pmd_clear_huge(pmd_t *pmd
+   */
+  int pud_free_pmd_page(pud_t *pud, unsigned long addr)
+  {
+++<<<<<<< HEAD
+ +	pmd_t *pmd, *pmd_sv;
+ +	pte_t *pte;
+++=======
++ 	struct ptdesc *pt;
++ 	pmd_t *pmd;
+++>>>>>>> e3ee38c1bc0b (x86/mm: Drop unnecessary PMD page copy when freeing)
+  	int i;
+  
+  	pmd = pud_pgtable(*pud);
+@@@ -749,9 -730,9 +746,15 @@@
+  	flush_tlb_kernel_range(addr, addr + PAGE_SIZE-1);
+  
+  	for (i = 0; i < PTRS_PER_PMD; i++) {
+++<<<<<<< HEAD
+ +		if (!pmd_none(pmd_sv[i])) {
+ +			pte = (pte_t *)pmd_page_vaddr(pmd_sv[i]);
+ +			pte_free_kernel(&init_mm, pte);
+++=======
++ 		if (!pmd_none(pmd[i])) {
++ 			pt = page_ptdesc(pmd_page(pmd[i]));
++ 			pagetable_dtor_free(pt);
+++>>>>>>> e3ee38c1bc0b (x86/mm: Drop unnecessary PMD page copy when freeing)
+  		}
+  	}
+  
+* Unmerged path arch/x86/mm/pgtable.c
