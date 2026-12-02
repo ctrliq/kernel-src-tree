@@ -1,0 +1,70 @@
+net: udp_tunnel: prevent double queueing in udp_tunnel_nic_device_sync
+
+jira KERNEL-1989
+cve CVE-2026-72405
+Rebuild_History Non-Buildable kernel-5.14.0-741.29.1.el9_9
+commit-author Eric Dumazet <edumazet@google.com>
+commit ecf69d4b43370c587e48d4d70289dbdb7e039d4d
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.29.1.el9_9/ecf69d4b.failed
+
+Yue Sun reported a use-after-free and debugobjects warning in
+udp_tunnel_nic_device_sync_work() during concurrent device operations.
+
+The workqueue core clears the internal pending bit before invoking the
+worker. At that point, a concurrent thread can queue the work again.
+When the already running worker eventually clears the work_pending flag
+to 0, it mistakenly clears the flag for the newly queued instance.
+udp_tunnel_nic_unregister() then observes work_pending as 0 and frees
+the structure while the second work item is still active in the queue,
+leading to UAF.
+
+Fix this by returning early in udp_tunnel_nic_device_sync() if
+work_pending is already set, preventing redundant work queueing.
+
+Fixes: cc4e3835eff4 ("udp_tunnel: add central NIC RX port offload infrastructure")
+	Reported-by: Yue Sun <samsun1006219@gmail.com>
+	Suggested-by: Jakub Kicinski <kuba@kernel.org>
+	Signed-off-by: Eric Dumazet <edumazet@google.com>
+Link: https://patch.msgid.link/20260625065938.654652-2-edumazet@google.com
+	Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit ecf69d4b43370c587e48d4d70289dbdb7e039d4d)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	net/ipv4/udp_tunnel_nic.c
+diff --cc net/ipv4/udp_tunnel_nic.c
+index bc3a043a5d5c,3b32a0afa979..000000000000
+--- a/net/ipv4/udp_tunnel_nic.c
++++ b/net/ipv4/udp_tunnel_nic.c
+@@@ -298,22 -301,11 +298,26 @@@ __udp_tunnel_nic_device_sync(struct net
+  static void
+  udp_tunnel_nic_device_sync(struct net_device *dev, struct udp_tunnel_nic *utn)
+  {
+++<<<<<<< HEAD
+ +	const struct udp_tunnel_nic_info *info = dev->udp_tunnel_nic_info;
+ +	bool may_sleep;
+ +
+ +	if (!utn->need_sync)
+++=======
++ 	if (!utn->need_sync || utn->work_pending)
+++>>>>>>> ecf69d4b4337 (net: udp_tunnel: prevent double queueing in udp_tunnel_nic_device_sync)
+  		return;
+  
+ -	queue_work(udp_tunnel_nic_workqueue, &utn->work);
+ -	utn->work_pending = 1;
+ +	/* Drivers which sleep in the callback need to update from
+ +	 * the workqueue, if we come from the tunnel driver's notification.
+ +	 */
+ +	may_sleep = info->flags & UDP_TUNNEL_NIC_INFO_MAY_SLEEP;
+ +	if (!may_sleep)
+ +		__udp_tunnel_nic_device_sync(dev, utn);
+ +	if (may_sleep || utn->need_replay) {
+ +		queue_work(udp_tunnel_nic_workqueue, &utn->work);
+ +		utn->work_pending = 1;
+ +	}
+  }
+  
+  static bool
+* Unmerged path net/ipv4/udp_tunnel_nic.c
