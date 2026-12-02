@@ -228,6 +228,7 @@ static void iso_chan_del(struct sock *sk, int err)
 }
 
 static void iso_conn_del(struct hci_conn *hcon, int err)
+	__must_hold(&hcon->hdev->lock)
 {
 	struct iso_conn *conn = hcon->iso_data;
 	struct sock *sk;
@@ -242,11 +243,10 @@ static void iso_conn_del(struct hci_conn *hcon, int err)
 	iso_conn_lock(conn);
 	sk = iso_sock_hold(conn);
 	iso_conn_unlock(conn);
-	iso_conn_put(conn);
 
 	if (!sk) {
 		iso_conn_put(conn);
-		return;
+		goto done;
 	}
 
 	iso_sock_cancel_timer(sk);
@@ -255,6 +255,15 @@ static void iso_conn_del(struct hci_conn *hcon, int err)
 	iso_chan_del(sk, err);
 	release_sock(sk);
 	sock_put(sk);
+
+done:
+	/* No sk access to conn->hcon any more (lock_sock + hdev->lock) */
+	iso_conn_lock(conn);
+	conn->hcon = NULL;
+	hcon->iso_data = NULL;
+	iso_conn_unlock(conn);
+
+	iso_conn_put(conn);
 }
 
 static int __iso_chan_add(struct iso_conn *conn, struct sock *sk,
@@ -268,6 +277,11 @@ static int __iso_chan_add(struct iso_conn *conn, struct sock *sk,
 	if (conn->sk) {
 		BT_ERR("conn->sk already set");
 		return -EBUSY;
+	}
+
+	if (!conn->hcon) {
+		BT_ERR("conn->hcon missing");
+		return -EIO;
 	}
 
 	iso_pi(sk)->conn = conn;
@@ -1688,6 +1702,7 @@ done:
 }
 
 static void iso_connect_cfm(struct hci_conn *hcon, __u8 status)
+	__must_hold(&hcon->hdev->lock)
 {
 	if (hcon->type != ISO_LINK) {
 		if (hcon->type != LE_LINK)
@@ -1695,8 +1710,10 @@ static void iso_connect_cfm(struct hci_conn *hcon, __u8 status)
 
 		/* Check if LE link has failed */
 		if (status) {
-			if (hcon->link)
+			if (hcon->link) {
+				lockdep_assert_held(&hcon->link->hdev->lock);
 				iso_conn_del(hcon->link, bt_to_errno(status));
+			}
 			return;
 		}
 
@@ -1719,6 +1736,7 @@ static void iso_connect_cfm(struct hci_conn *hcon, __u8 status)
 }
 
 static void iso_disconn_cfm(struct hci_conn *hcon, __u8 reason)
+	__must_hold(&hcon->hdev->lock)
 {
 	if (hcon->type != ISO_LINK)
 		return;
