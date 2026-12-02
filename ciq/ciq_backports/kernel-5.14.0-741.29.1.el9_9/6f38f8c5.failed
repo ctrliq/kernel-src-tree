@@ -1,0 +1,195 @@
+KVM: SVM: Flush cache only on CPUs running SEV guest
+
+jira KERNEL-1989
+cve CVE-2026-98718
+Rebuild_History Non-Buildable kernel-5.14.0-741.29.1.el9_9
+commit-author Zheyun Shen <szy0127@sjtu.edu.cn>
+commit 6f38f8c574642a822f2e85f079fa29a49176c49c
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.29.1.el9_9/6f38f8c5.failed
+
+On AMD CPUs without ensuring cache consistency, each memory page
+reclamation in an SEV guest triggers a call to do WBNOINVD/WBINVD on all
+CPUs, thereby affecting the performance of other programs on the host.
+
+Typically, an AMD server may have 128 cores or more, while the SEV guest
+might only utilize 8 of these cores. Meanwhile, host can use qemu-affinity
+to bind these 8 vCPUs to specific physical CPUs.
+
+Therefore, keeping a record of the physical core numbers each time a vCPU
+runs can help avoid flushing the cache for all CPUs every time.
+
+Take care to allocate the cpumask used to track which CPUs have run a
+vCPU when copying or moving an "encryption context", as nothing guarantees
+memory in a mirror VM is a strict subset of the ASID owner, and the
+destination VM for intrahost migration needs to maintain it's own set of
+CPUs.  E.g. for intrahost migration, if a CPU was used for the source VM
+but not the destination VM, then it can only have cached memory that was
+accessible to the source VM.  And a CPU that was run in the source is also
+used by the destination is no different than a CPU that was run in the
+destination only.
+
+Note, KVM is guaranteed to do flush caches prior to sev_vm_destroy(),
+thanks to kvm_arch_guest_memory_reclaimed for SEV and SEV-ES, and
+kvm_arch_gmem_invalidate() for SEV-SNP.  I.e. it's safe to free the
+cpumask prior to unregistering encrypted regions and freeing the ASID.
+
+Opportunistically clean up sev_vm_destroy()'s comment regarding what is
+(implicitly, what isn't) skipped  for mirror VMs.
+
+	Cc: Srikanth Aithal <sraithal@amd.com>
+	Reviewed-by: Tom Lendacky <thomas.lendacky@amd.com>
+	Signed-off-by: Zheyun Shen <szy0127@sjtu.edu.cn>
+Link: https://lore.kernel.org/r/20250522233733.3176144-9-seanjc@google.com
+Link: https://lore.kernel.org/all/935a82e3-f7ad-47d7-aaaf-f3d2b62ed768@amd.com
+Co-developed-by: Sean Christopherson <seanjc@google.com>
+	Signed-off-by: Sean Christopherson <seanjc@google.com>
+(cherry picked from commit 6f38f8c574642a822f2e85f079fa29a49176c49c)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/x86/kvm/svm/sev.c
+diff --cc arch/x86/kvm/svm/sev.c
+index 3c9ef1e73a8a,a62cd27a4f45..000000000000
+--- a/arch/x86/kvm/svm/sev.c
++++ b/arch/x86/kvm/svm/sev.c
+@@@ -715,6 -716,33 +722,36 @@@ static void sev_clflush_pages(struct pa
+  	}
+  }
+  
+++<<<<<<< HEAD
+++=======
++ static void sev_writeback_caches(struct kvm *kvm)
++ {
++ 	/*
++ 	 * Note, the caller is responsible for ensuring correctness if the mask
++ 	 * can be modified, e.g. if a CPU could be doing VMRUN.
++ 	 */
++ 	if (cpumask_empty(to_kvm_sev_info(kvm)->have_run_cpus))
++ 		return;
++ 
++ 	/*
++ 	 * Ensure that all dirty guest tagged cache entries are written back
++ 	 * before releasing the pages back to the system for use.  CLFLUSH will
++ 	 * not do this without SME_COHERENT, and flushing many cache lines
++ 	 * individually is slower than blasting WBINVD for large VMs, so issue
++ 	 * WBNOINVD (or WBINVD if the "no invalidate" variant is unsupported)
++ 	 * on CPUs that have done VMRUN, i.e. may have dirtied data using the
++ 	 * VM's ASID.
++ 	 *
++ 	 * For simplicity, never remove CPUs from the bitmap.  Ideally, KVM
++ 	 * would clear the mask when flushing caches, but doing so requires
++ 	 * serializing multiple calls and having responding CPUs (to the IPI)
++ 	 * mark themselves as still running if they are running (or about to
++ 	 * run) a vCPU for the VM.
++ 	 */
++ 	wbnoinvd_on_cpus_mask(to_kvm_sev_info(kvm)->have_run_cpus);
++ }
++ 
+++>>>>>>> 6f38f8c57464 (KVM: SVM: Flush cache only on CPUs running SEV guest)
+  static unsigned long get_num_contig_pages(unsigned long idx,
+  				struct page **inpages, unsigned long npages)
+  {
+@@@ -2720,12 -2740,7 +2768,16 @@@ int sev_mem_enc_unregister_region(struc
+  		goto failed;
+  	}
+  
+++<<<<<<< HEAD
+ +	/*
+ +	 * Ensure that all guest tagged cache entries are flushed before
+ +	 * releasing the pages back to the system for use. CLFLUSH will
+ +	 * not do this, so issue a WBINVD.
+ +	 */
+ +	wbinvd_on_all_cpus();
+++=======
++ 	sev_writeback_caches(kvm);
+++>>>>>>> 6f38f8c57464 (KVM: SVM: Flush cache only on CPUs running SEV guest)
+  
+  	__unregister_enc_region_locked(kvm, region);
+  
+@@@ -2773,9 -2792,8 +2831,12 @@@ int sev_vm_copy_enc_context_from(struc
+  	 * The mirror kvm holds an enc_context_owner ref so its asid can't
+  	 * disappear until we're done with it
+  	 */
+ -	source_sev = to_kvm_sev_info(source_kvm);
+ +	source_sev = &to_kvm_svm(source_kvm)->sev_info;
+  	kvm_get_kvm(source_kvm);
+++<<<<<<< HEAD
+ +	mirror_sev = &to_kvm_svm(kvm)->sev_info;
+++=======
+++>>>>>>> 6f38f8c57464 (KVM: SVM: Flush cache only on CPUs running SEV guest)
+  	list_add_tail(&mirror_sev->mirror_entry, &source_sev->mirror_vms);
+  
+  	/* Set enc_context_owner and copy its encryption context over */
+@@@ -3091,8 -3149,8 +3158,13 @@@ static void sev_flush_encrypted_page(st
+  
+  	return;
+  
+++<<<<<<< HEAD
+ +do_wbinvd:
+ +	wbinvd_on_all_cpus();
+++=======
++ do_sev_writeback_caches:
++ 	sev_writeback_caches(vcpu->kvm);
+++>>>>>>> 6f38f8c57464 (KVM: SVM: Flush cache only on CPUs running SEV guest)
+  }
+  
+  void sev_guest_memory_reclaimed(struct kvm *kvm)
+@@@ -3106,7 -3163,7 +3178,11 @@@
+  	if (!sev_guest(kvm) || sev_snp_guest(kvm))
+  		return;
+  
+++<<<<<<< HEAD
+ +	wbinvd_on_all_cpus();
+++=======
++ 	sev_writeback_caches(kvm);
+++>>>>>>> 6f38f8c57464 (KVM: SVM: Flush cache only on CPUs running SEV guest)
+  }
+  
+  void sev_free_vcpu(struct kvm_vcpu *vcpu)
+@@@ -3418,11 -3481,29 +3494,20 @@@ void sev_es_unmap_ghcb(struct vcpu_svm 
+  	svm->sev_es.ghcb = NULL;
+  }
+  
+ -int pre_sev_run(struct vcpu_svm *svm, int cpu)
+ +void pre_sev_run(struct vcpu_svm *svm, int cpu)
+  {
+  	struct svm_cpu_data *sd = per_cpu_ptr(&svm_data, cpu);
+ -	struct kvm *kvm = svm->vcpu.kvm;
+ -	unsigned int asid = sev_get_asid(kvm);
+ -
+ -	/*
+ -	 * Reject KVM_RUN if userspace attempts to run the vCPU with an invalid
+ -	 * VMSA, e.g. if userspace forces the vCPU to be RUNNABLE after an SNP
+ -	 * AP Destroy event.
+ -	 */
+ -	if (sev_es_guest(kvm) && !VALID_PAGE(svm->vmcb->control.vmsa_pa))
+ -		return -EINVAL;
+ +	unsigned int asid = sev_get_asid(svm->vcpu.kvm);
+  
++ 	/*
++ 	 * To optimize cache flushes when memory is reclaimed from an SEV VM,
++ 	 * track physical CPUs that enter the guest for SEV VMs and thus can
++ 	 * have encrypted, dirty data in the cache, and flush caches only for
++ 	 * CPUs that have entered the guest.
++ 	 */
++ 	if (!cpumask_test_cpu(cpu, to_kvm_sev_info(kvm)->have_run_cpus))
++ 		cpumask_set_cpu(cpu, to_kvm_sev_info(kvm)->have_run_cpus);
++ 
+  	/* Assign the asid allocated with this SEV guest */
+  	svm->asid = asid;
+  
+* Unmerged path arch/x86/kvm/svm/sev.c
+diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
+index d18efcb311a2..3765efd8f0da 100644
+--- a/arch/x86/kvm/svm/svm.h
++++ b/arch/x86/kvm/svm/svm.h
+@@ -98,6 +98,7 @@ struct kvm_sev_info {
+ 	void *guest_req_buf;    /* Bounce buffer for SNP Guest Request input */
+ 	void *guest_resp_buf;   /* Bounce buffer for SNP Guest Request output */
+ 	struct mutex guest_req_mutex; /* Must acquire before using bounce buffers */
++	cpumask_var_t have_run_cpus; /* CPUs that have done VMRUN for this VM. */
+ };
+ 
+ struct kvm_svm {
