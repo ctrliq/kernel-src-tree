@@ -1,0 +1,171 @@
+KVM: nSVM: Check validity of vmcs01 save area copied from SMRAM on RSM
+
+jira KERNEL-1996
+Rebuild_History Non-Buildable kernel-6.12.0-264.22.1.el10_3
+commit-author Sean Christopherson <seanjc@google.com>
+commit 053621535f014085c935879582dd3b65964a0dce
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.22.1.el10_3/05362153.failed
+
+When doing RSM to L2, validate L1's state after copying it back into vmcb01
+from SMRAM, as SMRAM is carved out of guest memory, i.e. is writable by the
+guest.  Failure to validate L1's state is especially problematic for inputs
+to MMU context, as KVM can end up with impossible CR4 vs. EFER state.  E.g.
+without the recent hardening FNAME(walk_addr_generic), a guest can trigger:
+
+  ------------[ cut here ]------------
+  UBSAN: array-index-out-of-bounds in arch/x86/kvm/mmu/paging_tmpl.h:435:15
+  index 3 is out of range for type 'u32 [2]'
+  CPU: 3 UID: 0 PID: 92 Comm: CPU 1/KVM Not tainted 7.3.0-rc1 #2 PREEMPT(lazy)
+  Hardware name: QEMU Standard PC (Q35 + ICH9, 2009), BIOS rel-1.17.0-0-gb52ca86e094d-prebuilt.qemu.org 04/01/2014
+  Call Trace:
+   <TASK>
+   dump_stack_lvl+0x5f/0x90
+   dump_stack+0x10/0x18
+   ubsan_epilogue+0x9/0x39
+   __ubsan_handle_out_of_bounds.cold+0x50/0x55
+   paging32_walk_addr_generic+0x889/0x970
+   paging32_page_fault+0x79/0xa60
+   kvm_mmu_do_page_fault+0x125/0x270
+   kvm_mmu_page_fault+0x88/0x7b0
+   npf_interception+0xc8/0x220 [kvm_amd]
+   svm_invoke_exit_handler+0x16d/0x1d0 [kvm_amd]
+   svm_handle_exit+0xb7/0x160 [kvm_amd]
+   vcpu_enter_guest+0x428/0x16a0
+   kvm_arch_vcpu_ioctl_run+0x479/0x920
+   kvm_vcpu_ioctl+0x316/0xb00
+   __x64_sys_ioctl+0xa3/0x100
+   x64_sys_call+0x281/0x23d0
+   do_syscall_64+0xba/0x550
+   entry_SYSCALL_64_after_hwframe+0x76/0x7e
+  RIP: 0033:0x79bb30deb04b
+   </TASK>
+  ---[ end trace ]---
+
+Fixes: 37be407b2ce8 ("KVM: nSVM: Fix L1 state corruption upon return from SMM")
+	Cc: stable@vger.kernel.org
+	Reported-by: Bill Wendling <morbo@google.com>
+	Reported-by: Stefan Teodorescu <fane@google.com>
+	Tested-by: Stefan Teodorescu <fane@google.com>
+	Signed-off-by: Sean Christopherson <seanjc@google.com>
+Message-ID: <20261022021046.295001-1-seanjc@google.com>
+	Signed-off-by: Paolo Bonzini <pbonzini@redhat.com>
+(cherry picked from commit 053621535f014085c935879582dd3b65964a0dce)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/x86/kvm/svm/nested.c
+#	arch/x86/kvm/svm/svm.c
+#	arch/x86/kvm/svm/svm.h
+diff --cc arch/x86/kvm/svm/nested.c
+index b2d88ec8ff9f,07554089ec05..000000000000
+--- a/arch/x86/kvm/svm/nested.c
++++ b/arch/x86/kvm/svm/nested.c
+@@@ -1814,8 -1983,8 +1829,7 @@@ static int svm_set_nested_state(struct 
+  		&user_kvm_nested_state->data.svm[0];
+  	struct vmcb_control_area *ctl;
+  	struct vmcb_save_area *save;
+- 	struct vmcb_save_area_cached save_cached;
+  	struct vmcb_ctrl_area_cached ctl_cached;
+ -	bool use_separate_l2_pat;
+  	unsigned long cr0;
+  	int ret;
+  
+@@@ -1880,15 -2049,25 +1894,19 @@@
+  
+  	/*
+  	 * Validate host state saved from before VMRUN (see
+ -	 * nested_svm_check_permissions). Note that the g_pat field is not
+ -	 * validated, because (a) it may have been clobbered by SMM before
+ -	 * KVM_GET_NESTED_STATE, and (b) it is not loaded at emulated
+ -	 * #VMEXIT.
+ +	 * nested_svm_check_permissions).
+  	 */
+++<<<<<<< HEAD
+ +	__nested_copy_vmcb_save_to_cache(&save_cached, save);
+ +	if (!(save->cr0 & X86_CR0_PG) ||
+ +	    !(save->cr0 & X86_CR0_PE) ||
+ +	    (save->rflags & X86_EFLAGS_VM) ||
+ +	    !__nested_vmcb_check_save(vcpu, &save_cached))
+++=======
++ 	if (!nested_svm_check_vmcb01_save(vcpu, save))
+++>>>>>>> 053621535f01 (KVM: nSVM: Check validity of vmcs01 save area copied from SMRAM on RSM)
+  		goto out_free;
+  
+ -	/*
+ -	 * Validate gPAT when the shared PAT quirk is disabled (i.e. L2
+ -	 * has its own gPAT). This is done separately from the
+ -	 * vmcb_save_area_cached validation above, because gPAT is L2
+ -	 * state, but the vmcb_save_area_cached is populated with L1 state.
+ -	 */
+ -	use_separate_l2_pat = (ctl_cached.misc_ctl & SVM_MISC_ENABLE_NP) &&
+ -			      !kvm_check_has_quirk(vcpu->kvm,
+ -						   KVM_X86_QUIRK_NESTED_SVM_SHARED_PAT);
+ -	if (use_separate_l2_pat && !kvm_pat_valid(kvm_state->hdr.svm.gpat))
+ -		goto out_free;
+  
+  	/*
+  	 * All checks done, we can enter guest mode. Userspace provides
+diff --cc arch/x86/kvm/svm/svm.c
+index b92dfa66c364,581bc3a23c95..000000000000
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@@ -4919,7 -5218,9 +4919,13 @@@ static int svm_leave_smm(struct kvm_vcp
+  	 * used during SMM (see svm_enter_smm())
+  	 */
+  
+++<<<<<<< HEAD
+ +	svm_copy_vmrun_state(&svm->vmcb01.ptr->save, map_save.hva + 0x400);
+++=======
++ 	svm_copy_vmrun_state(vcpu, &svm->vmcb01.ptr->save, m_save.map.hva + 0x400);
++ 	if (!nested_svm_check_vmcb01_save(vcpu, &svm->vmcb01.ptr->save))
++ 		return 1;
+++>>>>>>> 053621535f01 (KVM: nSVM: Check validity of vmcs01 save area copied from SMRAM on RSM)
+  
+  	/*
+  	 * Enter the nested guest now
+diff --cc arch/x86/kvm/svm/svm.h
+index dca8140e0ca2,b9f7786bf17c..000000000000
+--- a/arch/x86/kvm/svm/svm.h
++++ b/arch/x86/kvm/svm/svm.h
+@@@ -809,9 -911,32 +809,14 @@@ void nested_copy_vmcb_control_to_cache(
+  void nested_copy_vmcb_save_to_cache(struct vcpu_svm *svm,
+  				    struct vmcb_save_area *save);
+  void nested_sync_control_from_vmcb02(struct vcpu_svm *svm);
+++<<<<<<< HEAD
+ +void nested_vmcb02_compute_g_pat(struct vcpu_svm *svm);
+++=======
++ bool nested_svm_check_vmcb01_save(struct kvm_vcpu *vcpu,
++ 				  struct vmcb_save_area *save);
+++>>>>>>> 053621535f01 (KVM: nSVM: Check validity of vmcs01 save area copied from SMRAM on RSM)
+  void svm_switch_vmcb(struct vcpu_svm *svm, struct kvm_vmcb_info *target_vmcb);
+  
+ -
+ -static inline void __svm_pmu_handle_nested_transition(struct vcpu_svm *svm,
+ -						      bool defer)
+ -{
+ -	struct kvm_pmu *pmu = vcpu_to_pmu(&svm->vcpu);
+ -	u64 counters = *(u64 *)pmu->pmc_has_mode_specific_enables;
+ -
+ -	__kvm_pmu_reprogram_counters(pmu, counters, defer);
+ -}
+ -
+ -static inline void svm_pmu_handle_nested_transition(struct vcpu_svm *svm)
+ -{
+ -	/*
+ -	 * Do NOT defer reprogramming the counters by default.  Instructions
+ -	 * causing a state change are counted based on the _new_ CPU state
+ -	 * (e.g. a successful VMRUN is counted in guest mode). Hence, the
+ -	 * counters should be reprogrammed with the new state _before_ the
+ -	 * instruction is potentially counted upon emulation completion.
+ -	 */
+ -	__svm_pmu_handle_nested_transition(svm, false);
+ -}
+ -
+  extern struct kvm_x86_nested_ops svm_nested_ops;
+  
+  /* avic.c */
+* Unmerged path arch/x86/kvm/svm/nested.c
+* Unmerged path arch/x86/kvm/svm/svm.c
+* Unmerged path arch/x86/kvm/svm/svm.h
