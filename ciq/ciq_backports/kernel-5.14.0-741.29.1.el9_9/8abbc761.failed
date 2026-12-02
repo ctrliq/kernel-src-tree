@@ -1,0 +1,133 @@
+KVM: SEV: Nullify "have run CPUs" mask pointer when freeing it
+
+jira KERNEL-1989
+cve CVE-2026-98718
+Rebuild_History Non-Buildable kernel-5.14.0-741.29.1.el9_9
+commit-author Sean Christopherson <seanjc@google.com>
+commit 8abbc76120a74bfba1851bd97528099d715e45c6
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.29.1.el9_9/8abbc761.failed
+
+Nullify have_run_cpus when freeing the mask, particularly in the error path
+of __sev_guest_init(), so that KVM doesn't have to subtly use sev->active
+to track whether or not the mask has been freed.  As pointed out by Sashiko,
+blindly freeing the mask in sev_vm_destroy() results in a double-free if
+the mask is freed if __sev_guest_init() fails.
+
+Throw the logic in a helper as nullifying the pointer is frustratingly
+difficult and weird due to have_run_cpus being a single-entry array when
+CPUMASK_OFFSTACK=n.  Deliberately don't use CPUMASK_VAR_NULL, as it's not
+directly assignable when the cpumask is on-stack, e.g. requires using a
+local variable and a memcpy(), which is beyond ridiculous.  Furthermore,
+while clearing the on-stack bitmask is an unnecessary and arguably unwanted
+side effect, KVM absolutely relies on '0' being the "null" value given that
+the struct is zero-allocated.
+
+Opportunistically add an alloc() helper to pair with free(); there are just
+enough call sites to make doing so worthwhile.
+
+Fixes: 12c1f6e03f94 ("KVM: SEV: Free have_run_cpus during VM destruction even if VM is no longer SEV")
+	Cc: stable@vger.kernel.org
+	Reported-by: Sashiko Bot <sashiko-bot@kernel.org>
+Closes: https://lore.kernel.org/all/20260923165349.CAAF01F000FF@smtp.kernel.org
+	Signed-off-by: Sean Christopherson <seanjc@google.com>
+Message-ID: <20260928154644.2559454-2-seanjc@google.com>
+	Signed-off-by: Paolo Bonzini <pbonzini@redhat.com>
+(cherry picked from commit 8abbc76120a74bfba1851bd97528099d715e45c6)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/x86/kvm/svm/sev.c
+diff --cc arch/x86/kvm/svm/sev.c
+index 3c9ef1e73a8a,d3a2e6a51efc..000000000000
+--- a/arch/x86/kvm/svm/sev.c
++++ b/arch/x86/kvm/svm/sev.c
+@@@ -447,10 -557,14 +461,18 @@@ static int __sev_guest_init(struct kvm 
+  	init_args.probe = false;
+  	ret = sev_platform_init(&init_args);
+  	if (ret)
+++<<<<<<< HEAD
+ +		goto e_free;
+++=======
++ 		goto e_free_asid;
++ 
++ 	ret = sev_alloc_have_run_cpus(sev);
++ 	if (ret)
++ 		goto e_free_asid;
+++>>>>>>> 8abbc76120a7 (KVM: SEV: Nullify "have run CPUs" mask pointer when freeing it)
+  
+  	/* This needs to happen after SEV/SNP firmware initialization. */
+ -	if (snp_active) {
+ +	if (vm_type == KVM_X86_SNP_VM) {
+  		ret = snp_guest_req_init(kvm);
+  		if (ret)
+  			goto e_free;
+@@@ -465,6 -579,8 +487,11 @@@
+  	return 0;
+  
+  e_free:
+++<<<<<<< HEAD
+++=======
++ 	sev_free_have_run_cpus(sev);
++ e_free_asid:
+++>>>>>>> 8abbc76120a7 (KVM: SEV: Nullify "have run CPUs" mask pointer when freeing it)
+  	argp->error = init_args.error;
+  	sev_asid_free(sev);
+  	sev->asid = 0;
+@@@ -2059,6 -2194,20 +2086,23 @@@ int sev_vm_move_enc_context_from(struc
+  	if (ret)
+  		goto out_source_vcpu;
+  
+++<<<<<<< HEAD
+++=======
++ 	/*
++ 	 * Allocate a new have_run_cpus for the destination, i.e. don't copy
++ 	 * the set of CPUs from the source.  If a CPU was used to run a vCPU in
++ 	 * the source VM but is never used for the destination VM, then the CPU
++ 	 * can only have cached memory that was accessible to the source VM.
++ 	 * Furthermore, KVM *must* perform cache maintenance on the source VM,
++ 	 * as the source VM may have access to memory that the destination VM
++ 	 * does not, i.e. KVM could skip flushes if memory is reclaimed from
++ 	 * the old VM but not the new VM.
++ 	 */
++ 	ret = sev_alloc_have_run_cpus(dst_sev);
++ 	if (ret)
++ 		goto out_source_vcpu;
++ 
+++>>>>>>> 8abbc76120a7 (KVM: SEV: Nullify "have run CPUs" mask pointer when freeing it)
+  	sev_migrate_from(kvm, source_kvm);
+  	kvm_vm_dead(source_kvm);
+  	cg_cleanup_sev = src_sev;
+@@@ -2769,6 -2899,11 +2813,14 @@@ int sev_vm_copy_enc_context_from(struc
+  		goto e_unlock;
+  	}
+  
+++<<<<<<< HEAD
+++=======
++ 	mirror_sev = to_kvm_sev_info(kvm);
++ 	ret = sev_alloc_have_run_cpus(mirror_sev);
++ 	if (ret)
++ 		goto e_unlock;
++ 
+++>>>>>>> 8abbc76120a7 (KVM: SEV: Nullify "have run CPUs" mask pointer when freeing it)
+  	/*
+  	 * The mirror kvm holds an enc_context_owner ref so its asid can't
+  	 * disappear until we're done with it
+@@@ -2834,6 -2991,12 +2886,15 @@@ void sev_vm_destroy(struct kvm *kvm
+  	struct list_head *head = &sev->regions_list;
+  	struct list_head *pos, *q;
+  
+++<<<<<<< HEAD
+++=======
++ 	/*
++ 	 * Free the mask even if the VM is not *currently* an SEV VM, as it may
++ 	 * have been an SEV VM prior to intra-host migration.
++ 	 */
++ 	sev_free_have_run_cpus(sev);
++ 
+++>>>>>>> 8abbc76120a7 (KVM: SEV: Nullify "have run CPUs" mask pointer when freeing it)
+  	if (!sev_guest(kvm))
+  		return;
+  
+* Unmerged path arch/x86/kvm/svm/sev.c
