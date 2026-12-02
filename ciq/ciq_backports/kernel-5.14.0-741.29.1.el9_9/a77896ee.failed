@@ -1,0 +1,142 @@
+KVM: SEV: Prefer WBNOINVD over WBINVD for cache maintenance efficiency
+
+jira KERNEL-1989
+cve CVE-2026-98718
+Rebuild_History Non-Buildable kernel-5.14.0-741.29.1.el9_9
+commit-author Kevin Loughlin <kevinloughlin@google.com>
+commit a77896eea33db6fe393d1db1380e2e52f74546a2
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.29.1.el9_9/a77896ee.failed
+
+AMD CPUs currently execute WBINVD in the host when unregistering SEV
+guest memory or when deactivating SEV guests. Such cache maintenance is
+performed to prevent data corruption, wherein the encrypted (C=1)
+version of a dirty cache line might otherwise only be written back
+after the memory is written in a different context (ex: C=0), yielding
+corruption. However, WBINVD is performance-costly, especially because
+it invalidates processor caches.
+
+Strictly-speaking, unless the SEV ASID is being recycled (meaning the
+SNP firmware requires the use of WBINVD prior to DF_FLUSH), the cache
+invalidation triggered by WBINVD is unnecessary; only the writeback is
+needed to prevent data corruption in remaining scenarios.
+
+To improve performance in these scenarios, use WBNOINVD when available
+instead of WBINVD. WBNOINVD still writes back all dirty lines
+(preventing host data corruption by SEV guests) but does *not*
+invalidate processor caches. Note that the implementation of wbnoinvd()
+ensures fall back to WBINVD if WBNOINVD is unavailable.
+
+In anticipation of forthcoming optimizations to limit the WBNOINVD only
+to physical CPUs that have executed SEV guests, place the call to
+wbnoinvd_on_all_cpus() in a wrapper function sev_writeback_caches().
+
+	Signed-off-by: Kevin Loughlin <kevinloughlin@google.com>
+	Reviewed-by: Mingwei Zhang <mizhang@google.com>
+	Reviewed-by: Tom Lendacky <thomas.lendacky@amd.com>
+Link: https://lore.kernel.org/r/20250201000259.3289143-3-kevinloughlin@google.com
+[sean: tweak comment regarding CLFUSH]
+	Cc: Francesco Lavra <francescolavra.fl@gmail.com>
+Link: https://lore.kernel.org/r/20250522233733.3176144-8-seanjc@google.com
+	Signed-off-by: Sean Christopherson <seanjc@google.com>
+(cherry picked from commit a77896eea33db6fe393d1db1380e2e52f74546a2)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/x86/kvm/svm/sev.c
+diff --cc arch/x86/kvm/svm/sev.c
+index 3c9ef1e73a8a,ed39f8a4d9df..000000000000
+--- a/arch/x86/kvm/svm/sev.c
++++ b/arch/x86/kvm/svm/sev.c
+@@@ -3083,11 -3097,11 +3091,16 @@@ static void sev_flush_encrypted_page(st
+  
+  	/*
+  	 * VM Page Flush takes a host virtual address and a guest ASID.  Fall
+- 	 * back to WBINVD if this faults so as not to make any problems worse
+- 	 * by leaving stale encrypted data in the cache.
++ 	 * back to full writeback of caches if this faults so as not to make
++ 	 * any problems worse by leaving stale encrypted data in the cache.
+  	 */
+++<<<<<<< HEAD
+ +	if (WARN_ON_ONCE(wrmsrl_safe(MSR_AMD64_VM_PAGE_FLUSH, addr | asid)))
+ +		goto do_wbinvd;
+++=======
++ 	if (WARN_ON_ONCE(wrmsrq_safe(MSR_AMD64_VM_PAGE_FLUSH, addr | asid)))
++ 		goto do_sev_writeback_caches;
+++>>>>>>> a77896eea33d (KVM: SEV: Prefer WBNOINVD over WBINVD for cache maintenance efficiency)
+  
+  	return;
+  
+@@@ -3884,33 -3862,46 +3896,46 @@@ static int __sev_snp_update_protected_g
+  	 */
+  	vmcb_mark_all_dirty(svm->vmcb);
+  
+ -	if (!VALID_PAGE(svm->sev_es.snp_vmsa_gpa))
+ -		return;
+ +	return 0;
+ +}
+  
+ -	gfn = gpa_to_gfn(svm->sev_es.snp_vmsa_gpa);
+ -	svm->sev_es.snp_vmsa_gpa = INVALID_PAGE;
+ +/*
+ + * Invoked as part of svm_vcpu_reset() processing of an init event.
+ + */
+ +void sev_snp_init_protected_guest_state(struct kvm_vcpu *vcpu)
+ +{
+ +	struct vcpu_svm *svm = to_svm(vcpu);
+ +	int ret;
+  
+ -	slot = gfn_to_memslot(vcpu->kvm, gfn);
+ -	if (!slot)
+ +	if (!sev_snp_guest(vcpu->kvm))
+  		return;
+  
+ -	/*
+ -	 * The new VMSA will be private memory guest memory, so retrieve the
+ -	 * PFN from the gmem backend.
+ -	 */
+ -	if (kvm_gmem_get_pfn(vcpu->kvm, slot, gfn, &pfn, &page, NULL))
+ -		return;
+ +	mutex_lock(&svm->sev_es.snp_vmsa_mutex);
+  
+ +	if (!svm->sev_es.snp_ap_waiting_for_reset)
+ +		goto unlock;
+ +
+ +	svm->sev_es.snp_ap_waiting_for_reset = false;
+ +
+++<<<<<<< HEAD
+ +	ret = __sev_snp_update_protected_guest_state(vcpu);
+ +	if (ret)
+ +		vcpu_unimpl(vcpu, "snp: AP state update on init failed\n");
+++=======
++ 	/*
++ 	 * From this point forward, the VMSA will always be a guest-mapped page
++ 	 * rather than the initial one allocated by KVM in svm->sev_es.vmsa. In
++ 	 * theory, svm->sev_es.vmsa could be free'd and cleaned up here, but
++ 	 * that involves cleanups like flushing caches, which would ideally be
++ 	 * handled during teardown rather than guest boot.  Deferring that also
++ 	 * allows the existing logic for SEV-ES VMSAs to be re-used with
++ 	 * minimal SNP-specific changes.
++ 	 */
++ 	svm->sev_es.snp_has_guest_vmsa = true;
+++>>>>>>> a77896eea33d (KVM: SEV: Prefer WBNOINVD over WBINVD for cache maintenance efficiency)
+  
+ -	/* Use the new VMSA */
+ -	svm->vmcb->control.vmsa_pa = pfn_to_hpa(pfn);
+ -
+ -	/* Mark the vCPU as runnable */
+ -	kvm_set_mp_state(vcpu, KVM_MP_STATE_RUNNABLE);
+ -
+ -	/*
+ -	 * gmem pages aren't currently migratable, but if this ever changes
+ -	 * then care should be taken to ensure svm->sev_es.vmsa is pinned
+ -	 * through some other means.
+ -	 */
+ -	kvm_release_page_clean(page);
+ +unlock:
+ +	mutex_unlock(&svm->sev_es.snp_vmsa_mutex);
+  }
+  
+  static int sev_snp_ap_creation(struct vcpu_svm *svm)
+* Unmerged path arch/x86/kvm/svm/sev.c
