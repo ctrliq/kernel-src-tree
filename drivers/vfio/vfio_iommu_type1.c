@@ -2308,6 +2308,10 @@ static int vfio_iommu_type1_attach_group(void *iommu_data,
 				 * appropriate for all new uses.
 				 */
 				iommu_group = iommu_device->iommu_group;
+				if (!iommu_group) {
+					ret = -EINVAL;
+					goto out_free_group;
+				}
 				goto rhel_mdev_iommu_device;
 			}
 		}
