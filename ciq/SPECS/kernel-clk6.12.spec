@@ -675,6 +675,8 @@ BuildRequires: kmod, bash, coreutils, tar, git-core, which
 BuildRequires: bzip2, xz, findutils, m4, perl-interpreter, perl-Carp, perl-devel, perl-generators, make, diffutils, gawk, %compression
 BuildRequires: gcc, binutils, redhat-rpm-config, hmaccalc, bison, flex, gcc-c++
 BuildRequires: rust, rust-src, rustfmt, clippy
+# bindgen-cli is packaged in CRB on Rocky 9 (since 9.8)
+BuildRequires: bindgen-cli
 BuildRequires: net-tools, hostname, bc, elfutils-devel
 BuildRequires: dwarves
 BuildRequires: python3
@@ -1025,9 +1027,6 @@ Source3002: Patchlist.changelog
 
 Source4000: README.rst
 Source4002: gating.yaml
-
-# Bundled bindgen-cli source (not packaged in Rocky 9.6)
-Source5000: bindgen-cli.tar.gz
 
 ## Patches needed for building this package
 
@@ -2105,16 +2104,8 @@ cp_vmlinux()
 %define build_hostldflags %{?build_ldflags}
 %endif
 
-# Build bundled bindgen and add to PATH
-%{log_msg "Build bindgen"}
-BINDGEN_DIR=$RPM_BUILD_ROOT/bindgen
-BINDGEN_BUNDLE_NAME=$(basename %{SOURCE5000} .tar.gz)
-mkdir -p $BINDGEN_DIR
-tar -xf %{SOURCE5000} -C $BINDGEN_DIR
-pushd $BINDGEN_DIR/$BINDGEN_BUNDLE_NAME
-cargo build --offline --frozen --release
-export PATH="$PWD/target/release:$PATH"
-popd
+# bindgen-cli is provided by the buildroot's system packages (CRB)
+%{log_msg "Using system bindgen"}
 bindgen --version
 
 %define make %{__make} %{?cross_opts} %{?make_opts} HOSTCFLAGS="%{?build_hostcflags}" HOSTLDFLAGS="%{?build_hostldflags}"
