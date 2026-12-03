@@ -761,9 +761,8 @@ BuildRequires: zstd
 %endif
 BuildRequires: gcc, binutils, redhat-rpm-config, hmaccalc, bison, flex, gcc-c++
 BuildRequires: rust, rust-src, rustfmt, clippy
-%if 0%{?rhel} >= 10
+# bindgen-cli is packaged in CRB on el9 (since Rocky 9.8) and el10
 BuildRequires: bindgen-cli
-%endif
 BuildRequires: net-tools, hostname, bc, elfutils-devel
 BuildRequires: dwarves
 BuildRequires: python3
@@ -1175,11 +1174,6 @@ Source3002: Patchlist.changelog
 %endif
 
 Source4000: README.rst
-
-# Bundled bindgen-cli source (not packaged in Rocky 9)
-%if 0%{?rhel} < 10
-Source5000: bindgen-cli.tar.gz
-%endif
 
 ## Patches needed for building this package
 
@@ -2296,20 +2290,8 @@ cp_vmlinux()
 %define build_hostldflags %{?build_ldflags}
 %endif
 
-%if 0%{?rhel} < 10
-# Build bundled bindgen and add to PATH (not packaged in Rocky 9)
-%{log_msg "Build bundled bindgen"}
-BINDGEN_DIR=$RPM_BUILD_ROOT/bindgen
-BINDGEN_BUNDLE_NAME=$(basename %{SOURCE5000} .tar.gz)
-mkdir -p $BINDGEN_DIR
-tar -xf %{SOURCE5000} -C $BINDGEN_DIR
-pushd $BINDGEN_DIR/$BINDGEN_BUNDLE_NAME
-cargo build --offline --frozen --release
-export PATH="$PWD/target/release:$PATH"
-popd
-%else
+# bindgen-cli is provided by the buildroot's system packages (CRB)
 %{log_msg "Using system bindgen"}
-%endif
 bindgen --version
 
 %define make %{__make} %{?cross_opts} %{?make_opts} HOSTCFLAGS="%{?build_hostcflags}" HOSTLDFLAGS="%{?build_hostldflags}"
