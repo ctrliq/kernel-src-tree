@@ -4289,8 +4289,9 @@ int kvm_arch_vcpu_ioctl_set_guest_debug(struct kvm_vcpu *vcpu,
 		kvm_s390_set_cpuflags(vcpu, CPUSTAT_P);
 
 		if (dbg->control & KVM_GUESTDBG_USE_HW_BP) {
-			scoped_guard(srcu, &vcpu->kvm->srcu)
-				rc = kvm_s390_import_bp_data(vcpu, dbg);
+			int srcu_idx = srcu_read_lock(&vcpu->kvm->srcu);
+			rc = kvm_s390_import_bp_data(vcpu, dbg);
+			srcu_read_unlock(&vcpu->kvm->srcu, srcu_idx);
 		}
 	} else {
 		kvm_s390_clear_cpuflags(vcpu, CPUSTAT_P);
