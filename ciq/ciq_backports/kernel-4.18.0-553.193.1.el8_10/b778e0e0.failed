@@ -1,0 +1,287 @@
+NFSD: check truncate permission under inode lock
+
+jira KERNEL-2001
+cve CVE-2026-89713
+Rebuild_History Non-Buildable kernel-4.18.0-553.193.1.el8_10
+commit-author Chuck Lever <chuck.lever@oracle.com>
+commit b778e0e0a16759f22a70579c3cf8d254a40d4a7f
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.193.1.el8_10/b778e0e0.failed
+
+nfsd_setattr() checks whether a size update needs NFSD_MAY_TRUNC
+before it takes inode_lock(). The comparison uses the file size sampled
+by that unlocked read, but the actual ATTR_SIZE update is applied later
+under inode_lock() by notify_change().
+
+This leaves a TOCTOU window for append-only files. If a client sends a
+SETATTR that does not shrink the file at the time of the unlocked
+sample, a concurrent append can extend the file before nfsd_setattr()
+takes inode_lock(). notify_change() then applies a real truncation
+without the NFSD_MAY_TRUNC check that rejects IS_APPEND(inode). The VFS
+truncate syscall paths perform their own append-only checks before
+calling notify_change(), so NFSD must make this decision against the
+locked size it is about to change.
+
+Split the write-count acquisition from the truncation permission check.
+Keep get_write_access() before the locked setattr work, then recheck
+whether the requested size is below i_size_read(inode) after inode_lock()
+has been acquired and before notify_change(ATTR_SIZE). This also avoids
+the plain unlocked inode->i_size load.
+
+Fixes: 783112f7401f ("nfsd: special case truncates some more")
+	Cc: stable@vger.kernel.org
+Assisted-by: kres:claude-opus-4-7
+	Reported-by: Chris Mason <clm@meta.com>
+	Signed-off-by: Jeff Layton <jlayton@kernel.org>
+Link: https://patch.msgid.link/20260530-nfsd-fixes-v2-6-f27e8eb4d974@kernel.org
+	Signed-off-by: Chuck Lever <chuck.lever@oracle.com>
+(cherry picked from commit b778e0e0a16759f22a70579c3cf8d254a40d4a7f)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/nfsd/vfs.c
+diff --cc fs/nfsd/vfs.c
+index 435997212dd7,a3940548136f..000000000000
+--- a/fs/nfsd/vfs.c
++++ b/fs/nfsd/vfs.c
+@@@ -356,42 -419,90 +356,53 @@@ nfsd_sanitize_attrs(struct inode *inode
+  }
+  
+  static __be32
+- nfsd_get_write_access(struct svc_rqst *rqstp, struct svc_fh *fhp,
+- 		struct iattr *iap)
++ nfsd_may_truncate(struct svc_rqst *rqstp, struct svc_fh *fhp,
++ 		  struct iattr *iap)
+  {
+  	struct inode *inode = d_inode(fhp->fh_dentry);
+ +	int host_err;
+  
+- 	if (iap->ia_size < inode->i_size) {
+- 		__be32 err;
++ 	if (iap->ia_size >= i_size_read(inode))
++ 		return nfs_ok;
+  
+++<<<<<<< HEAD
+ +		err = nfsd_permission(rqstp, fhp->fh_export, fhp->fh_dentry,
+ +				NFSD_MAY_TRUNC | NFSD_MAY_OWNER_OVERRIDE);
+ +		if (err)
+ +			return err;
+ +	}
+ +
+ +	host_err = get_write_access(inode);
+ +	if (host_err)
+ +		goto out_nfserrno;
+ +
+ +	host_err = locks_verify_truncate(inode, NULL, iap->ia_size);
+ +	if (host_err)
+ +		goto out_put_write_access;
+ +	return 0;
+ +
+ +out_put_write_access:
+ +	put_write_access(inode);
+ +out_nfserrno:
+ +	return nfserrno(host_err);
+++=======
++ 	return nfsd_permission(&rqstp->rq_cred, fhp->fh_export, fhp->fh_dentry,
++ 			       NFSD_MAY_TRUNC | NFSD_MAY_OWNER_OVERRIDE);
++ }
++ 
++ static __be32
++ nfsd_get_write_access(struct svc_fh *fhp)
++ {
++ 	return nfserrno(get_write_access(d_inode(fhp->fh_dentry)));
+++>>>>>>> b778e0e0a167 (NFSD: check truncate permission under inode lock)
+  }
+  
+ -static int __nfsd_setattr(struct dentry *dentry, struct iattr *iap)
+ -{
+ -	int host_err;
+ -
+ -	if (iap->ia_valid & ATTR_SIZE) {
+ -		/*
+ -		 * RFC5661, Section 18.30.4:
+ -		 *   Changing the size of a file with SETATTR indirectly
+ -		 *   changes the time_modify and change attributes.
+ -		 *
+ -		 * (and similar for the older RFCs)
+ -		 */
+ -		struct iattr size_attr = {
+ -			.ia_valid	= ATTR_SIZE | ATTR_CTIME | ATTR_MTIME,
+ -			.ia_size	= iap->ia_size,
+ -		};
+ -
+ -		if (iap->ia_size < 0)
+ -			return -EFBIG;
+ -
+ -		host_err = notify_change(&nop_mnt_idmap, dentry, &size_attr, NULL);
+ -		if (host_err)
+ -			return host_err;
+ -		iap->ia_valid &= ~ATTR_SIZE;
+ -
+ -		/*
+ -		 * Avoid the additional setattr call below if the only other
+ -		 * attribute that the client sends is the mtime, as we update
+ -		 * it as part of the size change above.
+ -		 */
+ -		if ((iap->ia_valid & ~ATTR_MTIME) == 0)
+ -			return 0;
+ -	}
+ -
+ -	if ((iap->ia_valid & ~ATTR_DELEG) == 0)
+ -		return 0;
+ -
+ -	/*
+ -	 * If ATTR_DELEG is set, then this is an update from a client that
+ -	 * holds a delegation. If this is an update for only the atime, the
+ -	 * ctime should not be changed. If the update contains the mtime
+ -	 * too, then ATTR_CTIME should already be set.
+ -	 */
+ -	if (!(iap->ia_valid & ATTR_DELEG))
+ -		iap->ia_valid |= ATTR_CTIME;
+ -
+ -	return notify_change(&nop_mnt_idmap, dentry, iap, NULL);
+ -}
+ -
+ -/**
+ - * nfsd_setattr - Set various file attributes.
+ - * @rqstp: controlling RPC transaction
+ - * @fhp: filehandle of target
+ - * @attr: attributes to set
+ - * @guardtime: do not act if ctime.tv_sec does not match this timestamp
+ - *
+ - * This call may adjust the contents of @attr (in particular, this
+ - * call may change the bits in the na_iattr.ia_valid field).
+ - *
+ - * Returns nfs_ok on success, otherwise an NFS status code is
+ - * returned. Caller must release @fhp by calling fh_put in either
+ - * case.
+ +/*
+ + * Set various file attributes.  After this call fhp needs an fh_put.
+   */
+  __be32
+ -nfsd_setattr(struct svc_rqst *rqstp, struct svc_fh *fhp,
+ -	     struct nfsd_attrs *attr, const struct timespec64 *guardtime)
+ +nfsd_setattr(struct svc_rqst *rqstp, struct svc_fh *fhp, struct iattr *iap,
+ +	     int check_guard, time64_t guardtime)
+  {
+  	struct dentry	*dentry;
+  	struct inode	*inode;
+@@@ -461,43 -566,83 +472,55 @@@
+  			return err;
+  	}
+  
+++<<<<<<< HEAD
+ +	fh_lock(fhp);
+ +	if (size_change) {
+ +		/*
+ +		 * RFC5661, Section 18.30.4:
+ +		 *   Changing the size of a file with SETATTR indirectly
+ +		 *   changes the time_modify and change attributes.
+ +		 *
+ +		 * (and similar for the older RFCs)
+ +		 */
+ +		struct iattr size_attr = {
+ +			.ia_valid	= ATTR_SIZE | ATTR_CTIME | ATTR_MTIME,
+ +			.ia_size	= iap->ia_size,
+ +		};
+++=======
++ 	inode_lock(inode);
++ 	if (size_change) {
++ 		err = nfsd_may_truncate(rqstp, fhp, iap);
++ 		if (err)
++ 			goto out_unlock;
++ 	}
++ 	err = fh_fill_pre_attrs(fhp);
++ 	if (err)
++ 		goto out_unlock;
+++>>>>>>> b778e0e0a167 (NFSD: check truncate permission under inode lock)
+  
+ -	if (guardtime) {
+ -		struct timespec64 ctime = inode_get_ctime(inode);
+ -		if ((u32)guardtime->tv_sec != (u32)ctime.tv_sec ||
+ -		    guardtime->tv_nsec != ctime.tv_nsec) {
+ -			err = nfserr_notsync;
+ -			goto out_fill_attrs;
+ -		}
+ -	}
+ +		host_err = -EFBIG;
+ +		if (iap->ia_size < 0)
+ +			goto out_unlock;
+  
+ -	for (retries = 1;;) {
+ -		struct iattr attrs;
+ +		host_err = notify_change(dentry, &size_attr, NULL);
+ +		if (host_err)
+ +			goto out_unlock;
+ +		iap->ia_valid &= ~ATTR_SIZE;
+  
+  		/*
+ -		 * notify_change() can alter its iattr argument, making
+ -		 * @iap unsuitable for submission multiple times. Make a
+ -		 * copy for every loop iteration.
+ -		 */
+ -		attrs = *iap;
+ -		host_err = __nfsd_setattr(dentry, &attrs);
+ -		if (host_err != -EAGAIN || !retries--)
+ -			break;
+ -		if (!nfsd_wait_for_delegreturn(rqstp, inode))
+ -			break;
+ -	}
+ -	if (attr->na_seclabel && attr->na_seclabel->len)
+ -		attr->na_labelerr = security_inode_setsecctx(dentry,
+ -			attr->na_seclabel->data, attr->na_seclabel->len);
+ -	if (IS_ENABLED(CONFIG_FS_POSIX_ACL) && attr->na_dpacl) {
+ -		if (!S_ISDIR(inode->i_mode))
+ -			attr->na_dpaclerr = -EINVAL;
+ -		else if (attr->na_dpacl->a_count > 0)
+ -			/* a_count == 0 means delete the ACL. */
+ -			attr->na_dpaclerr = set_posix_acl(&nop_mnt_idmap,
+ -						dentry, ACL_TYPE_DEFAULT,
+ -						attr->na_dpacl);
+ -		else
+ -			attr->na_dpaclerr = set_posix_acl(&nop_mnt_idmap,
+ -						dentry, ACL_TYPE_DEFAULT,
+ -						NULL);
+ -	}
+ -	if (IS_ENABLED(CONFIG_FS_POSIX_ACL) && attr->na_pacl) {
+ -		/*
+ -		 * For any file system that is not ACL_SCOPE_FILE_OBJECT,
+ -		 * a_count == 0 MUST reply nfserr_inval.
+ -		 * For a file system that is ACL_SCOPE_FILE_OBJECT,
+ -		 * a_count == 0 deletes the ACL.
+ -		 * XXX File systems that are ACL_SCOPE_FILE_OBJECT
+ -		 * are not yet supported.
+ +		 * Avoid the additional setattr call below if the only other
+ +		 * attribute that the client sends is the mtime, as we update
+ +		 * it as part of the size change above.
+  		 */
+ -		if (attr->na_pacl->a_count > 0)
+ -			attr->na_paclerr = set_posix_acl(&nop_mnt_idmap,
+ -							dentry, ACL_TYPE_ACCESS,
+ -							attr->na_pacl);
+ -		else
+ -			attr->na_paclerr = -EINVAL;
+ +		if ((iap->ia_valid & ~ATTR_MTIME) == 0)
+ +			goto out_unlock;
+  	}
+ -out_fill_attrs:
+ -	/*
+ -	 * RFC 1813 Section 3.3.2 does not mandate that an NFS server
+ -	 * returns wcc_data for SETATTR. Some client implementations
+ -	 * depend on receiving wcc_data, however, to sort out partial
+ -	 * updates (eg., the client requested that size and mode be
+ -	 * modified, but the server changed only the file mode).
+ -	 */
+ -	fh_fill_post_attrs(fhp);
+ +
+ +	iap->ia_valid |= ATTR_CTIME;
+ +	host_err = notify_change(dentry, iap, NULL);
+ +
+  out_unlock:
+ -	inode_unlock(inode);
+ +	fh_unlock(fhp);
+  	if (size_change)
+  		put_write_access(inode);
+  out:
+* Unmerged path fs/nfsd/vfs.c
