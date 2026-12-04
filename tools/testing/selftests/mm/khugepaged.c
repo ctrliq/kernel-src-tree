@@ -520,6 +520,16 @@ static bool wait_for_scan(const char *msg, char *p, int nr_hpages,
 		usleep(TICK);
 	}
 
+	/*
+	 * The file and shmem tests rely on refaults to install PMD mappings
+	 * after collapse. MADV_NOHUGEPAGE would prevent those mappings.
+	 *
+	 * Apply MADV_NOHUGEPAGE only to anonymous VMAs to prevent khugepaged
+	 * from unexpectedly collapsing pages during the test.
+	 */
+	if (ops == &__anon_ops)
+		madvise(p, nr_hpages * hpage_pmd_size, MADV_NOHUGEPAGE);
+
 	return timeout == -1;
 }
 
