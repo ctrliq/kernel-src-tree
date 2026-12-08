@@ -423,6 +423,7 @@ struct tcp_sock {
 #if IS_ENABLED(CONFIG_MPTCP)
 	bool	is_mptcp;
 #endif
+	RH_KABI_FILL_HOLE(u8 syn_fastopen_child:1) /* created TFO passive child socket */
 #if IS_ENABLED(CONFIG_SMC)
 	bool	(*smc_hs_congested)(const struct sock *sk);
 	bool	syn_smc;	/* SYN includes SMC */
