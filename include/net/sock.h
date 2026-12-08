@@ -505,6 +505,7 @@ struct sock {
 #endif
 	u16			sk_tsflags;
 	u8			sk_shutdown;
+	RH_KABI_FILL_HOLE(u8 sk_unhashed_state)
 	atomic_t		sk_tskey;
 	atomic_t		sk_zckey;
 
