@@ -429,7 +429,7 @@ void netpoll_send_udp(struct netpoll *np, const char *msg, int len)
 	udph = udp_hdr(skb);
 	udph->source = htons(np->local_port);
 	udph->dest = htons(np->remote_port);
-	udph->len = htons(udp_len);
+	udp_set_len_short(udph, udp_len);
 
 	if (np->ipv6) {
 		udph->check = 0;
