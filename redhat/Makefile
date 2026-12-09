@@ -652,6 +652,7 @@ sources-rh: $(TARBALL) generate-testpatch-tmp setup-source dist-configs-check
 		kernel.sbat.template \
 		dracut-virt.conf \
 		keys/redhatsecureboot504.cer \
+		uki.cmdline \
 		$(SOURCES)/
 	@cat $$(ls -1 $(PACKAGE_NAME).changelog-* | sort -t '.' -k 3 -n -r) \
 		> $(SOURCES)/kernel.changelog
