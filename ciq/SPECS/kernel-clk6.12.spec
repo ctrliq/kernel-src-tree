@@ -163,7 +163,7 @@ Summary: The Linux kernel
 %define debugbuildsenabled 1
 %define el_version 9
 %define kernel_major_minor 6.12
-%define kernel_patch 118
+%define kernel_patch 121
 %define buildid .1
 %define specversion %{kernel_major_minor}.%{kernel_patch}
 %define pkgrelease 1%{?buildid}
@@ -4170,8 +4170,11 @@ fi\
 #
 #
 %changelog
-* Wed Nov 18 2026 github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com> - 6.12.118-1.1.el9
--- Rebased changes for Linux 6.12.118 (https://github.com/ctrliq/kernel-src-tree/releases/tag/ciq_kernel-6.12.118-1)
+* Wed Dec 09 2026 Brett Mastbergen <bmastbergen@ciq.com> - 6.12.121-1.1.el9
+-- Rebased changes for Linux 6.12.121 (https://github.com/ctrliq/kernel-src-tree/releases/tag/ciq_kernel-6.12.121-1)
+-- [CIQ] v6.12.121 - rebased configs (Brett Mastbergen)
+-- spec: use system bindgen-cli on el9 and drop bundled bindgen source (Brett Mastbergen)
+-- [CIQ] v6.12.118 - updated spec (github-actions[bot])
 -- [CIQ] v6.12.117 - updated spec (github-actions[bot])
 -- [CIQ] v6.12.116 - updated spec (github-actions[bot])
 -- [CIQ] v6.12.115 - updated spec (github-actions[bot])
@@ -4266,7 +4269,7 @@ fi\
 -- arm64: add kernel config option to lock down when in Secure Boot mode (Linn Crosetto)
 -- github actions: Make Builds on Merge Request Work (Jonathan Maple)
 -- Add CIQ configs (Jonathan Maple)
--- Linux 6.12.118 (https://cdn.kernel.org/pub/linux/kernel/v6.x/ChangeLog-6.12.118)
+-- Linux 6.12.121 (https://cdn.kernel.org/pub/linux/kernel/v6.x/ChangeLog-6.12.121)
 
 
 ###
