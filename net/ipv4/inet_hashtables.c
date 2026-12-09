@@ -686,6 +686,11 @@ int __inet_hash(struct sock *sk, struct sock *osk)
 		return 0;
 	}
 	WARN_ON(!sk_unhashed(sk));
+
+	if (unlikely(sk->sk_unhashed_state &&
+		     sk->sk_unhashed_state != TCP_LISTEN))
+		return -EINVAL;
+
 	ilb = &hashinfo->listening_hash[inet_sk_listen_hashfn(sk)];
 
 	spin_lock(&ilb->lock);
@@ -732,6 +737,8 @@ void inet_unhash(struct sock *sk)
 
 	if (sk_unhashed(sk))
 		return;
+
+	sk->sk_unhashed_state = sk->sk_state;
 
 	if (sk->sk_state == TCP_LISTEN) {
 		ilb = &hashinfo->listening_hash[inet_sk_listen_hashfn(sk)];
@@ -786,6 +793,9 @@ int __inet_hash_connect(struct inet_timewait_death_row *death_row,
 	int ret, i, low, high;
 	int l3mdev;
 	u32 index;
+
+	if (unlikely(sk->sk_unhashed_state == TCP_LISTEN))
+		return -EINVAL;
 
 	if (port) {
 		head = &hinfo->bhash[inet_bhashfn(net, port,
