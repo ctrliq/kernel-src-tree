@@ -1,0 +1,80 @@
+ovl: set OVL_WHITEOUTS before publishing the upper dir
+
+jira KERNEL-2015
+cve CVE-2026-99424
+Rebuild_History Non-Buildable kernel-5.14.0-741.32.1.el9_9
+commit-author Chris Mason <mason@kernel.org>
+commit cbec8610ec5aaf35df50094ff639febc23f20773
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.32.1.el9_9/cbec8610.failed
+
+Listing a directory while it is copied up causes a use-after-free of
+the readdir cache.
+
+A merge directory must never be iterated as a real upper directory:
+that mode frees the cache in OVL_I(inode)->cache without looking at
+its refcount, while files opened in merged mode still use it.
+ovl_copy_up_workdir() publishes the upper dentry before it sets
+OVL_WHITEOUTS, and ovl_dir_open() samples both without a lock, so an
+open between the two stores finds the upper directory and takes it
+for a real one.
+
+With a delay between the two stores, an unprivileged process that
+listed a directory during its copy-up saw only "." and "..", and its
+next getdents freed the readdir cache of another descriptor.
+
+Fix this by setting OVL_WHITEOUTS before ovl_inode_update(), so that
+ovl_dir_reset() agrees with ovl_dir_open(), and by testing
+OVL_TYPE_MERGE() of the path type in ovl_dir_open(), so that an open
+that observes the upper dentry never iterates a merge dir as a real
+dir, regardless of the order in which it observes the flag.
+
+Fixes: b79e05aaa166 ("ovl: no direct iteration for dir with origin xattr")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Chris Mason <mason@kernel.org>
+	Signed-off-by: Josef Bacik <josef@toxicpanda.com>
+[amir: test OVL_TYPE_MERGE() instead of smp_rmb() in ovl_dir_open()]
+Link: https://lore.kernel.org/linux-unionfs/CAOQ4uxh-1J2OBjnDVbrrrjy1puSOW0kABvghN85ih6dtKUBTyA@mail.gmail.com/
+	Signed-off-by: Amir Goldstein <amir73il@gmail.com>
+(cherry picked from commit cbec8610ec5aaf35df50094ff639febc23f20773)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/overlayfs/copy_up.c
+diff --cc fs/overlayfs/copy_up.c
+index 58125742b28d,92b3d08a0234..000000000000
+--- a/fs/overlayfs/copy_up.c
++++ b/fs/overlayfs/copy_up.c
+@@@ -799,11 -819,10 +799,15 @@@ static int ovl_copy_up_workdir(struct o
+  
+  	if (!c->metacopy)
+  		ovl_set_upperdata(inode);
+- 	ovl_inode_update(inode, temp);
+  	if (S_ISDIR(inode->i_mode))
+  		ovl_set_flag(OVL_WHITEOUTS, inode);
+++<<<<<<< HEAD
+ +unlock:
+ +	unlock_rename(c->workdir, c->destdir);
+++=======
++ 	ovl_inode_update(inode, temp);
++ out:
+++>>>>>>> cbec8610ec5a (ovl: set OVL_WHITEOUTS before publishing the upper dir)
+  	ovl_end_write(c->dentry);
+  
+  	return err;
+* Unmerged path fs/overlayfs/copy_up.c
+diff --git a/fs/overlayfs/readdir.c b/fs/overlayfs/readdir.c
+index 9946133cb092..9c690bc3e9a8 100644
+--- a/fs/overlayfs/readdir.c
++++ b/fs/overlayfs/readdir.c
+@@ -961,7 +961,8 @@ static int ovl_dir_open(struct inode *inode, struct file *file)
+ 		return PTR_ERR(realfile);
+ 	}
+ 	od->realfile = realfile;
+-	od->is_real = ovl_dir_is_real(inode);
++	od->is_real = !OVL_TYPE_MERGE(type) &&
++		      !ovl_test_flag(OVL_WHITEOUTS, inode);
+ 	od->is_upper = OVL_TYPE_UPPER(type);
+ 	file->private_data = od;
+ 
