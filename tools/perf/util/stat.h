@@ -203,6 +203,7 @@ void evlist__copy_res_stats(struct perf_stat_config *config, struct evlist *evli
 int perf_stat_process_counter(struct perf_stat_config *config,
 			      struct evsel *counter);
 void perf_stat_merge_counters(struct perf_stat_config *config, struct evlist *evlist);
+bool evsel__is_alias(struct evsel *evsel_a, struct evsel *evsel_b);
 void perf_stat_process_percore(struct perf_stat_config *config, struct evlist *evlist);
 
 struct perf_tool;
