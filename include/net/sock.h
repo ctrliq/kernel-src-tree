@@ -529,7 +529,7 @@ struct sock {
 	RH_KABI_RESERVE(13)
 	RH_KABI_RESERVE(14)
 	RH_KABI_RESERVE(15)
-	RH_KABI_RESERVE(16)
+	RH_KABI_USE(16, u8			sk_unhashed_state)
 };
 
 enum sk_pacing {
