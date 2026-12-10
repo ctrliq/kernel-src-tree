@@ -40,6 +40,10 @@
 	} while (0)
 #endif
 
+#ifndef CLONE_NEWTIME
+#define CLONE_NEWTIME	0x00000080
+#endif
+
 #define ksft_assert(condition) \
 	do { if (!(condition)) ksft_exit_fail_msg("Assertion failed: %s\n", #condition); } while (0)
 
