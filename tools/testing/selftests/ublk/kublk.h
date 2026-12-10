@@ -22,7 +22,16 @@
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <linux/io_uring.h>
+/*
+ * Newer liburing.h defines enum value IORING_OP_PIPE and io_uring_sqe union field
+ * pipe_flags, which are not present in this kernel's older UAPI header.
+ * pipe_flags is unioned with open_flags, so we define it temporarily as such.
+ */
+#define IORING_OP_PIPE (IORING_OP_WRITEV_FIXED + 1)
+#define pipe_flags open_flags
 #include <liburing.h>
+#undef pipe_flags
+#undef IORING_OP_PIPE
 #include <semaphore.h>
 
 /* allow ublk_dep.h to override ublk_cmd.h */
