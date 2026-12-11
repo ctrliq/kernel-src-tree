@@ -111,6 +111,7 @@ available subsections can be seen below.
    xillybus
    zorro
    hte/index
+   hw-recoverable-errors
    dpll
    wbrf
    crypto/index
