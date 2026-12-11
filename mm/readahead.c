@@ -701,15 +701,8 @@ void page_cache_sync_ra(struct readahead_control *ractl,
 		do_forced_ra = true;
 	}
 
-	/*
-	 * be dumb, but given changes introduced for RHEL-22476
-	 * clamp req_count to a value never larger than the
-	 * max readahed window.
-	 */
+	/* be dumb */
 	if (do_forced_ra) {
-		unsigned long ra_pages = ractl->ra->ra_pages ?
-					 ractl->ra->ra_pages : 1;
-		req_count = min_t(unsigned long, req_count, ra_pages);
 		force_page_cache_ra(ractl, req_count);
 		return;
 	}
