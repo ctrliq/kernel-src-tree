@@ -551,11 +551,9 @@ void BPF_STRUCT_OPS(fcg_stopping, struct task_struct *p, bool runnable)
 	 * too much, determine the execution time by taking explicit timestamps
 	 * instead of depending on @p->scx.slice.
 	 */
-	if (!fifo_sched) {
-		u64 delta = scale_by_task_weight_inverse(p, SCX_SLICE_DFL - p->scx.slice);
-
-		scx_bpf_task_set_dsq_vtime(p, p->scx.dsq_vtime + delta);
-	}
+	if (!fifo_sched)
+		p->scx.dsq_vtime +=
+			(SCX_SLICE_DFL - p->scx.slice) * 100 / p->scx.weight;
 
 	taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
 	if (!taskc) {
@@ -836,7 +834,7 @@ s32 BPF_STRUCT_OPS(fcg_init_task, struct task_struct *p,
 	if (!(cgc = find_cgrp_ctx(args->cgroup)))
 		return -ENOENT;
 
-	scx_bpf_task_set_dsq_vtime(p, cgc->tvtime_now);
+	p->scx.dsq_vtime = cgc->tvtime_now;
 
 	return 0;
 }
@@ -936,7 +934,7 @@ void BPF_STRUCT_OPS(fcg_cgroup_move, struct task_struct *p,
 		return;
 
 	delta = (s64)(p->scx.dsq_vtime - from_cgc->tvtime_now);
-	scx_bpf_task_set_dsq_vtime(p, to_cgc->tvtime_now + delta);
+	p->scx.dsq_vtime = to_cgc->tvtime_now + delta;
 }
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(fcg_init)
