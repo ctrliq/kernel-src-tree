@@ -481,6 +481,14 @@ static const struct attribute_group platform_profile_group = {
  */
 void platform_profile_notify(struct device *dev)
 {
+	/*
+	 * Pre-multi-handler notify() was a no-op when no profile was
+	 * registered. Callers may still invoke this with a NULL/ERR
+	 * pointer if registration never succeeded; ignore those.
+	 */
+	if (IS_ERR_OR_NULL(dev))
+		return;
+
 	scoped_cond_guard(mutex_intr, return, &profile_lock) {
 		_notify_class_profile(dev, NULL);
 	}
