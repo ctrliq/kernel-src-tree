@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <sys/mount.h>
 
+#include "wrappers.h"
+
 #include "kselftest_harness.h"
 
 #define ASSERT_ERRNO(expected, _t, seen)				\
@@ -48,7 +50,7 @@ FIXTURE_TEARDOWN(ns)
 
 TEST_F(ns, fscontext_log_enodata)
 {
-	int fsfd = fsopen("tmpfs", FSOPEN_CLOEXEC);
+	int fsfd = sys_fsopen("tmpfs", FSOPEN_CLOEXEC);
 	ASSERT_SUCCESS(fsfd);
 
 	/* A brand new fscontext has no log entries. */
@@ -61,10 +63,10 @@ TEST_F(ns, fscontext_log_enodata)
 
 TEST_F(ns, fscontext_log_errorfc)
 {
-	int fsfd = fsopen("tmpfs", FSOPEN_CLOEXEC);
+	int fsfd = sys_fsopen("tmpfs", FSOPEN_CLOEXEC);
 	ASSERT_SUCCESS(fsfd);
 
-	ASSERT_ERRNO_EQ(-EINVAL, fsconfig(fsfd, FSCONFIG_SET_STRING, "invalid-arg", "123", 0));
+	ASSERT_ERRNO_EQ(-EINVAL, sys_fsconfig(fsfd, FSCONFIG_SET_STRING, "invalid-arg", "123", 0));
 
 	char buf[128] = {};
 	ASSERT_SUCCESS(read(fsfd, buf, sizeof(buf)));
@@ -77,15 +79,15 @@ TEST_F(ns, fscontext_log_errorfc)
 
 TEST_F(ns, fscontext_log_errorfc_after_fsmount)
 {
-	int fsfd = fsopen("tmpfs", FSOPEN_CLOEXEC);
+	int fsfd = sys_fsopen("tmpfs", FSOPEN_CLOEXEC);
 	ASSERT_SUCCESS(fsfd);
 
-	ASSERT_ERRNO_EQ(-EINVAL, fsconfig(fsfd, FSCONFIG_SET_STRING, "invalid-arg", "123", 0));
+	ASSERT_ERRNO_EQ(-EINVAL, sys_fsconfig(fsfd, FSCONFIG_SET_STRING, "invalid-arg", "123", 0));
 
-	ASSERT_SUCCESS(fsconfig(fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0));
-	int mfd = fsmount(fsfd, FSMOUNT_CLOEXEC, MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NOSUID);
+	ASSERT_SUCCESS(sys_fsconfig(fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0));
+	int mfd = sys_fsmount(fsfd, FSMOUNT_CLOEXEC, MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NOSUID);
 	ASSERT_SUCCESS(mfd);
-	ASSERT_SUCCESS(move_mount(mfd, "", AT_FDCWD, "/tmp", MOVE_MOUNT_F_EMPTY_PATH));
+	ASSERT_SUCCESS(sys_move_mount(mfd, "", AT_FDCWD, "/tmp", MOVE_MOUNT_F_EMPTY_PATH));
 
 	/*
 	 * The fscontext log should still contain data even after
@@ -102,10 +104,10 @@ TEST_F(ns, fscontext_log_errorfc_after_fsmount)
 
 TEST_F(ns, fscontext_log_emsgsize)
 {
-	int fsfd = fsopen("tmpfs", FSOPEN_CLOEXEC);
+	int fsfd = sys_fsopen("tmpfs", FSOPEN_CLOEXEC);
 	ASSERT_SUCCESS(fsfd);
 
-	ASSERT_ERRNO_EQ(-EINVAL, fsconfig(fsfd, FSCONFIG_SET_STRING, "invalid-arg", "123", 0));
+	ASSERT_ERRNO_EQ(-EINVAL, sys_fsconfig(fsfd, FSCONFIG_SET_STRING, "invalid-arg", "123", 0));
 
 	char buf[128] = {};
 	/*
