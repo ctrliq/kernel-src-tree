@@ -22,6 +22,7 @@ typedef struct {
 #include "kselftest_harness.h"
 #include "../statmount/statmount.h"
 #include "../utils.h"
+#include "../wrappers.h"
 
 static const char root_mntpoint_templ[] = "/tmp/mount-notify_test_root.XXXXXX";
 
@@ -287,7 +288,7 @@ TEST_F(fanotify, move)
 
 	check_mounted(_metadata, mnts, 2);
 
-	ret = move_mount(AT_FDCWD, "/a", AT_FDCWD, "/b", 0);
+	ret = sys_move_mount(AT_FDCWD, "/a", AT_FDCWD, "/b", 0);
 	ASSERT_EQ(ret, 0);
 
 	move_id = expect_notify_mask(_metadata, self, FAN_MNT_ATTACH | FAN_MNT_DETACH);
@@ -334,18 +335,18 @@ TEST_F(fanotify, fsmount)
 	int ret, fs, mnt;
 	uint64_t mnts[2] = { self->root_id };
 
-	fs = fsopen("tmpfs", 0);
+	fs = sys_fsopen("tmpfs", 0);
 	ASSERT_GE(fs, 0);
 
-        ret = fsconfig(fs, FSCONFIG_CMD_CREATE, 0, 0, 0);
+        ret = sys_fsconfig(fs, FSCONFIG_CMD_CREATE, 0, 0, 0);
 	ASSERT_EQ(ret, 0);
 
-        mnt = fsmount(fs, 0, 0);
+        mnt = sys_fsmount(fs, 0, 0);
 	ASSERT_GE(mnt, 0);
 
         close(fs);
 
-	ret = move_mount(mnt, "", AT_FDCWD, "/a", MOVE_MOUNT_F_EMPTY_PATH);
+	ret = sys_move_mount(mnt, "", AT_FDCWD, "/a", MOVE_MOUNT_F_EMPTY_PATH);
 	ASSERT_EQ(ret, 0);
 
         close(mnt);
