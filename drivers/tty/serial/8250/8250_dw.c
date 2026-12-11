@@ -356,7 +356,7 @@ static int dw8250_handle_irq(struct uart_port *p)
 	switch (FIELD_GET(DW_UART_IIR_IID, iir)) {
 	case UART_IIR_NO_INT:
 		if (d->uart_16550_compatible || up->dma) {
-			uart_port_unlock_irqrestore(p, flags);
+			uart_unlock_and_check_sysrq_irqrestore(p, flags);
 			return 0;
 		}
 
@@ -365,7 +365,7 @@ static int dw8250_handle_irq(struct uart_port *p)
 			dw8250_quirk_ier_kick(p);
 		d->no_int_count = (d->no_int_count + 1) % DW_UART_QUIRK_IER_KICK_THRES;
 
-		uart_port_unlock_irqrestore(p, flags);
+		uart_unlock_and_check_sysrq_irqrestore(p, flags);
 
 		return 0;
 
@@ -375,7 +375,7 @@ static int dw8250_handle_irq(struct uart_port *p)
 
 		d->no_int_count = 0;
 
-		uart_port_unlock_irqrestore(p, flags);
+		uart_unlock_and_check_sysrq_irqrestore(p, flags);
 
 		return 1;
 	}
@@ -411,7 +411,7 @@ static int dw8250_handle_irq(struct uart_port *p)
 
 	serial8250_handle_irq_locked(p, iir);
 
-	uart_port_unlock_irqrestore(p, flags);
+	uart_unlock_and_check_sysrq_irqrestore(p, flags);
 
 	return 1;
 }
