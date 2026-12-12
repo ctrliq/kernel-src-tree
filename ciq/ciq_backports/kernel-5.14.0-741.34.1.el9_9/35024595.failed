@@ -1,0 +1,181 @@
+smb: client: clear post-EOF pagecache when extending a file via truncate
+
+jira KERNEL-2027
+Rebuild_History Non-Buildable kernel-5.14.0-741.34.1.el9_9
+commit-author Paulo Alcantara <pc@manguebit.org>
+commit 35024595f641e790e24609f3f046e1667e3b280a
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.34.1.el9_9/35024595.failed
+
+cifs_setsize() relied on pagecache_isize_extended() to zero the tail of
+the folio straddling the old EOF, but that helper is a no-op on CIFS
+(i_blkbits is 14), so data dirtied past EOF through an mmap survived
+and became visible once the file was extended.
+
+Use netfs_clear_stale_post_isize() instead, called after i_size is
+updated since cifs_setsize() callers hold i_rwsem exclusively for the
+whole resize.  truncate_pagecache() is then called as in
+truncate_setsize(): a no-op on extend, and it drops the pagecache
+beyond the new EOF on shrink.
+
+Also thread old_size as an explicit parameter through cifs_setsize()
+and cifs_resize_file_locked(), captured by each caller before its own
+resize RPC.  This closes a race where a concurrent stat() could adopt
+the RPC's already-updated server size via is_size_safe_to_change()
+before cifs_setsize() reads old_size itself.
+
+Closes: https://sashiko.dev/#/patchset/20260921230755.1133425-1-pc%40manguebit.org
+Fixes: c510edb9734a ("cifs: call pagecache_isize_extended() in cifs_setsize() when extending")
+	Reviewed-by: David Howells <dhowells@redhat.com>
+	Reviewed-by: Namjae Jeon <linkinjeon@kernel.org>
+	Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+	Cc: Christian Brauner <brauner@kernel.org>
+	Cc: Matthew Wilcox <willy@infradead.org>
+	Cc: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+	Cc: Shyam Prasad N <sprasad@microsoft.com>
+	Cc: Tom Talpey <tom@talpey.com>
+	Cc: Bharath SM <bharathsm@microsoft.com>
+	Cc: stable@vger.kernel.org
+(cherry picked from commit 35024595f641e790e24609f3f046e1667e3b280a)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/smb/client/file.c
+#	fs/smb/client/inode.c
+diff --cc fs/smb/client/file.c
+index a1b36d4b22a5,4bcb87610897..000000000000
+--- a/fs/smb/client/file.c
++++ b/fs/smb/client/file.c
+@@@ -683,15 -1016,20 +683,26 @@@ static int cifs_do_truncate(const unsig
+  	rc = cifs_file_flush(xid, inode, cfile);
+  	if (!rc) {
+  		if (cfile) {
+++<<<<<<< HEAD
+++=======
++ 			struct netfs_inode *ictx = netfs_inode(inode);
++ 			loff_t old_size = i_size_read(inode);
++ 
+++>>>>>>> 35024595f641 (smb: client: clear post-EOF pagecache when extending a file via truncate)
+  			tcon = tlink_tcon(cfile->tlink);
+  			server = tcon->ses->server;
+ -			netfs_wb_begin(ictx, false);
+  			rc = server->ops->set_file_size(xid, tcon,
+  							cfile, 0, false);
+  			if (!rc) {
+++<<<<<<< HEAD
+ +				netfs_resize_file(&cinode->netfs, 0);
+ +				cifs_setsize(inode, 0);
+++=======
++ 				netfs_resize_file(&cinode->netfs, 0, true);
++ 				cifs_setsize(inode, old_size, 0);
+++>>>>>>> 35024595f641 (smb: client: clear post-EOF pagecache when extending a file via truncate)
+  				cifs_invalidate_cache(inode, 0);
+  			}
+ -			netfs_wb_end(ictx);
+  		} else {
+  			/*
+  			 * No cached handle; evict stale pages so they can't
+diff --cc fs/smb/client/inode.c
+index f968608f9727,5062474991cf..000000000000
+--- a/fs/smb/client/inode.c
++++ b/fs/smb/client/inode.c
+@@@ -3056,19 -3068,28 +3053,32 @@@ void cifs_setsize(struct inode *inode, 
+  		inode->i_blocks = blocks;
+  	spin_unlock(&inode->i_lock);
+  	inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
++ 
++ 	/*
++ 	 * Zero the tail of the folio straddling the old EOF so data dirtied
++ 	 * past EOF through an mmap isn't exposed.  truncate_pagecache() then
++ 	 * drops any pagecache beyond the new EOF, as in truncate_setsize().
++ 	 */
+  	if (offset > old_size)
+- 		pagecache_isize_extended(inode, old_size, offset);
++ 		netfs_clear_stale_post_isize(inode, old_size, offset);
++ 
+  	truncate_pagecache(inode, offset);
+ -	netfs_wait_for_outstanding_io(inode);
+  }
+  
+- void cifs_resize_file_locked(struct inode *inode, loff_t offset)
++ void cifs_resize_file_locked(struct inode *inode, loff_t old_size,
++ 			     loff_t offset)
+  {
+  	struct fscache_cookie *cookie = cifs_inode_cookie(inode);
+  
+  	lockdep_assert_held_write(&inode->i_rwsem);
+  
+++<<<<<<< HEAD
+ +	netfs_resize_file(netfs_inode(inode), offset);
+ +	cifs_setsize(inode, offset);
+++=======
++ 	netfs_resize_file(netfs_inode(inode), offset, true);
++ 	cifs_setsize(inode, old_size, offset);
+++>>>>>>> 35024595f641 (smb: client: clear post-EOF pagecache when extending a file via truncate)
+  
+  	if (!cookie)
+  		return;
+diff --git a/fs/smb/client/cifsfs.h b/fs/smb/client/cifsfs.h
+index b1524c0c2876..7d029c7cf9ef 100644
+--- a/fs/smb/client/cifsfs.h
++++ b/fs/smb/client/cifsfs.h
+@@ -145,8 +145,9 @@ ssize_t cifs_file_copychunk_range(unsigned int xid, struct file *src_file,
+ 				  unsigned int flags);
+ 
+ long cifs_ioctl(struct file *filep, unsigned int command, unsigned long arg);
+-void cifs_setsize(struct inode *inode, loff_t offset);
+-void cifs_resize_file_locked(struct inode *inode, loff_t offset);
++void cifs_setsize(struct inode *inode, loff_t old_size, loff_t offset);
++void cifs_resize_file_locked(struct inode *inode, loff_t old_size,
++			     loff_t offset);
+ 
+ struct fs_context;
+ struct smb3_fs_context;
+* Unmerged path fs/smb/client/file.c
+* Unmerged path fs/smb/client/inode.c
+diff --git a/fs/smb/client/smb2ops.c b/fs/smb/client/smb2ops.c
+index be934e4c6c9e..2a68119673f8 100644
+--- a/fs/smb/client/smb2ops.c
++++ b/fs/smb/client/smb2ops.c
+@@ -2241,6 +2241,7 @@ smb2_duplicate_extents(const unsigned int xid,
+ 	struct duplicate_extents_to_file dup_ext_buf;
+ 	struct timespec64 ts;
+ 	struct cifs_tcon *tcon = tlink_tcon(trgtfile->tlink);
++	loff_t old_size;
+ 	u64 asize;
+ 
+ 	/* server fileays advertise duplicate extent support with this flag */
+@@ -2259,11 +2260,12 @@ smb2_duplicate_extents(const unsigned int xid,
+ 			       trgtfile->fid.volatile_fid, tcon->tid,
+ 			       tcon->ses->Suid, src_off, dest_off, len);
+ 	inode = d_inode(trgtfile->dentry);
+-	if (i_size_read(inode) < dest_off + len) {
++	old_size = i_size_read(inode);
++	if (old_size < dest_off + len) {
+ 		rc = smb2_set_file_size(xid, tcon, trgtfile, dest_off + len, false);
+ 		if (rc)
+ 			goto duplicate_extents_out;
+-		cifs_resize_file_locked(inode, dest_off + len);
++		cifs_resize_file_locked(inode, old_size, dest_off + len);
+ 	}
+ 	rc = SMB2_ioctl(xid, tcon, trgtfile->fid.persistent_fid,
+ 			trgtfile->fid.volatile_fid,
+@@ -3830,7 +3832,7 @@ static long smb3_simple_falloc(struct file *file, struct cifs_tcon *tcon,
+ 			}
+ 
+ 			new_eof = off + len;
+-			cifs_resize_file_locked(inode, new_eof);
++			cifs_resize_file_locked(inode, old_eof, new_eof);
+ 
+ 			qrc = SMB2_query_info(xid, tcon,
+ 					      cfile->fid.persistent_fid,
+@@ -3878,7 +3880,7 @@ static long smb3_simple_falloc(struct file *file, struct cifs_tcon *tcon,
+ 		if (rc)
+ 			goto out;
+ 
+-		cifs_resize_file_locked(inode, new_eof);
++		cifs_resize_file_locked(inode, old_eof, new_eof);
+ 
+ 		qrc = SMB2_query_info(xid, tcon,
+ 				      cfile->fid.persistent_fid,
