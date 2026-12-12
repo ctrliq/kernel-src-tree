@@ -1,0 +1,168 @@
+tcp: fastopen: note that a child socket was created
+
+jira KERNEL-2037
+cve CVE-2026-143150
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Jeremy Harris <jgh@exim.org>
+commit bc2550b4e195754fbb24aac1f012d3dd9e3b4edc
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/bc2550b4.failed
+
+tcp: fastopen: note that a child socket was created
+
+This uses up the last bit in a field of tcp_sock.
+
+	Signed-off-by: Jeremy Harris <jgh@exim.org>
+	Reviewed-by: Eric Dumazet <edumazet@google.com>
+	Reviewed-by: Neal Cardwell <ncardwell@google.com>
+Link: https://patch.msgid.link/20250423124334.4916-2-jgh@exim.org
+	Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit bc2550b4e195754fbb24aac1f012d3dd9e3b4edc)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	include/linux/tcp.h
+#	net/ipv4/tcp_fastopen.c
+diff --cc include/linux/tcp.h
+index 214e778bf8d4,a8af71623ba7..000000000000
+--- a/include/linux/tcp.h
++++ b/include/linux/tcp.h
+@@@ -281,37 -386,15 +281,41 @@@ struct tcp_sock 
+  		syn_fastopen_exp:1,/* SYN includes Fast Open exp. option */
+  		syn_fastopen_ch:1, /* Active TFO re-enabling probe */
+  		syn_data_acked:1,/* data in SYN is acked by SYN-ACK */
+++<<<<<<< HEAD
+ +		is_cwnd_limited:1;/* forward progress limited by snd_cwnd? */
+ +	u32	tlp_high_seq;	/* snd_nxt at the time of TLP retransmit. */
+++=======
++ 		syn_fastopen_child:1; /* created TFO passive child socket */
+++>>>>>>> bc2550b4e195 (tcp: fastopen: note that a child socket was created)
+  
+ -	u8	keepalive_probes; /* num of allowed keep alive probes	*/
+ -	u32	tcp_tx_delay;	/* delay (in usec) added to TX packets */
+ +	u64	tcp_wstamp_ns;	/* departure time for next sent data packet */
+ +	u64	tcp_clock_cache; /* cache last tcp_clock_ns() (see tcp_mstamp_refresh()) */
+  
+  /* RTT measurement */
+ +	u64	tcp_mstamp;	/* most recent packet received/sent */
+ +	u32	srtt_us;	/* smoothed round trip time << 3 in usecs */
+ +	u32	mdev_us;	/* medium deviation			*/
+  	u32	mdev_max_us;	/* maximal mdev for the last rtt period	*/
+ +	u32	rttvar_us;	/* smoothed mdev_max			*/
+ +	u32	rtt_seq;	/* sequence number to update rttvar	*/
+ +	struct  minmax rtt_min;
+ +
+ +	u32	packets_out;	/* Packets which are "in flight"	*/
+ +	u32	retrans_out;	/* Retransmitted packets out		*/
+ +	u32	max_packets_out;  /* max packets_out in last window */
+ +	u32	max_packets_seq;  /* right edge of max_packets_out flight */
+  
+ +	u16	urg_data;	/* Saved octet of OOB data and control flags */
+ +	u8	ecn_flags;	/* ECN status bits.			*/
+ +	u8	keepalive_probes; /* num of allowed keep alive probes	*/
+ +	u32	reordering;	/* Packet reordering metric.		*/
+  	u32	reord_seen;	/* number of data packet reordering events */
+ +	u32	snd_up;		/* Urgent pointer		*/
+ +
+ +/*
+ + *      Options received (usually on last packet, some only on SYN packets).
+ + */
+ +	struct tcp_options_received rx_opt;
+  
+  /*
+   *	Slow start and congestion control (see also Nagle, and Karn & Partridge)
+diff --cc net/ipv4/tcp_fastopen.c
+index 68698a75a84a,9b83d639b5ac..000000000000
+--- a/net/ipv4/tcp_fastopen.c
++++ b/net/ipv4/tcp_fastopen.c
+@@@ -342,35 -366,48 +342,53 @@@ struct sock *tcp_try_fastopen(struct so
+  		return NULL;
+  	}
+  
+ -	if (tcp_fastopen_no_cookie(sk, dst, TFO_SERVER_COOKIE_NOT_REQD))
+ +	if (syn_data &&
+ +	    tcp_fastopen_no_cookie(sk, dst, TFO_SERVER_COOKIE_NOT_REQD))
+  		goto fastopen;
+  
+ -	if (foc->len == 0) {
+ -		/* Client requests a cookie. */
+ -		tcp_fastopen_cookie_gen(sk, req, skb, &valid_foc);
+ -	} else if (foc->len > 0) {
+ -		ret = tcp_fastopen_cookie_gen_check(sk, req, skb, foc,
+ -						    &valid_foc);
+ -		if (!ret) {
+ -			NET_INC_STATS(sock_net(sk),
+ -				      LINUX_MIB_TCPFASTOPENPASSIVEFAIL);
+ -		} else {
+ -			/* Cookie is valid. Create a (full) child socket to
+ -			 * accept the data in SYN before returning a SYN-ACK to
+ -			 * ack the data. If we fail to create the socket, fall
+ -			 * back and ack the ISN only but includes the same
+ -			 * cookie.
+ -			 *
+ -			 * Note: Data-less SYN with valid cookie is allowed to
+ -			 * send data in SYN_RECV state.
+ -			 */
+ +	if (foc->len >= 0 &&  /* Client presents or requests a cookie */
+ +	    tcp_fastopen_cookie_gen(sk, req, skb, &valid_foc) &&
+ +	    foc->len == TCP_FASTOPEN_COOKIE_SIZE &&
+ +	    foc->len == valid_foc.len &&
+ +	    !memcmp(foc->val, valid_foc.val, foc->len)) {
+ +		/* Cookie is valid. Create a (full) child socket to accept
+ +		 * the data in SYN before returning a SYN-ACK to ack the
+ +		 * data. If we fail to create the socket, fall back and
+ +		 * ack the ISN only but includes the same cookie.
+ +		 *
+ +		 * Note: Data-less SYN with valid cookie is allowed to send
+ +		 * data in SYN_RECV state.
+ +		 */
+  fastopen:
+++<<<<<<< HEAD
+ +		child = tcp_fastopen_create_child(sk, skb, req);
+ +		if (child) {
+ +			foc->len = -1;
+++=======
++ 			child = tcp_fastopen_create_child(sk, skb, req);
++ 			if (child) {
++ 				if (ret == 2) {
++ 					valid_foc.exp = foc->exp;
++ 					*foc = valid_foc;
++ 					NET_INC_STATS(sock_net(sk),
++ 						      LINUX_MIB_TCPFASTOPENPASSIVEALTKEY);
++ 				} else {
++ 					foc->len = -1;
++ 				}
++ 				NET_INC_STATS(sock_net(sk),
++ 					      LINUX_MIB_TCPFASTOPENPASSIVE);
++ 				tcp_sk(child)->syn_fastopen_child = 1;
++ 				return child;
++ 			}
+++>>>>>>> bc2550b4e195 (tcp: fastopen: note that a child socket was created)
+  			NET_INC_STATS(sock_net(sk),
+ -				      LINUX_MIB_TCPFASTOPENPASSIVEFAIL);
+ +				      LINUX_MIB_TCPFASTOPENPASSIVE);
+ +			return child;
+  		}
+ -	}
+ +		NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPFASTOPENPASSIVEFAIL);
+ +	} else if (foc->len > 0) /* Client presents an invalid cookie */
+ +		NET_INC_STATS(sock_net(sk), LINUX_MIB_TCPFASTOPENPASSIVEFAIL);
+ +
+  	valid_foc.exp = foc->exp;
+  	*foc = valid_foc;
+  	return NULL;
+* Unmerged path include/linux/tcp.h
+diff --git a/net/ipv4/tcp.c b/net/ipv4/tcp.c
+index 6b6f85f6e790..85a9422397c9 100644
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -2709,6 +2709,7 @@ int tcp_disconnect(struct sock *sk, int flags)
+ 	tp->rack.reo_wnd_persist = 0;
+ 	tp->rack.dsack_seen = 0;
+ 	tp->syn_data_acked = 0;
++	tp->syn_fastopen_child = 0;
+ 	tp->rx_opt.saw_tstamp = 0;
+ 	tp->rx_opt.dsack = 0;
+ 	tp->rx_opt.num_sacks = 0;
+* Unmerged path net/ipv4/tcp_fastopen.c
