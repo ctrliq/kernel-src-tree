@@ -1,0 +1,104 @@
+ovl: do not copy up a dentry that was removed
+
+jira KERNEL-2032
+cve CVE-2026-99419
+Rebuild_History Non-Buildable kernel-6.12.0-264.25.1.el10_3
+commit-author Chris Mason <mason@kernel.org>
+commit f635192ad223d2009ee640b63adf5ce3198aa338
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.25.1.el10_3/f635192a.failed
+
+A change to a removed file through an open descriptor replaces whatever
+has its old name in the upper layer.
+
+Copy up must only create a name in the upper directory, never replace
+one. After an unlink, an rmdir or a rename over a lower dentry, a
+dentry that an open file keeps alive still has its old parent and name,
+but in the upper directory that name is now a whiteout or a new object.
+ovl_copy_up_workdir() renames the copy over it, which brings back the
+removed object and destroys whatever took its name.
+
+An unprivileged user opened a lower FIFO and unlinked it, root created
+a file at that name, and fchmod on the old descriptor replaced the file
+of root with the FIFO.
+
+Fix this by looking up the target name of the rename in
+ovl_copy_up_workdir() with LOOKUP_EXCL, so that copy up fails with
+-EEXIST if the name is taken, as copy up with O_TMPFILE already does
+when it links the copy to the name.
+
+Fixes: e9be9d5e76e3 ("overlay filesystem")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Chris Mason <mason@kernel.org>
+	Signed-off-by: Josef Bacik <josef@toxicpanda.com>
+[amir: use LOOKUP_EXCL instead of relying on d_unhashed()]
+	Signed-off-by: Amir Goldstein <amir73il@gmail.com>
+(cherry picked from commit f635192ad223d2009ee640b63adf5ce3198aa338)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/overlayfs/copy_up.c
+diff --cc fs/overlayfs/copy_up.c
+index 6f2d356a386b,286978d47ef7..000000000000
+--- a/fs/overlayfs/copy_up.c
++++ b/fs/overlayfs/copy_up.c
+@@@ -800,39 -789,27 +800,51 @@@ static int ovl_copy_up_workdir(struct o
+  	 * ovl_copy_up_data(), so lock workdir and destdir and make sure that
+  	 * temp wasn't moved before copy up completion or cleanup.
+  	 */
+++<<<<<<< HEAD
+ +	ovl_start_write(c->dentry);
+ +	trap = lock_rename(c->workdir, c->destdir);
+ +	if (trap || temp->d_parent != c->workdir) {
+ +		/* temp or workdir moved underneath us? abort without cleanup */
+ +		dput(temp);
+++=======
++ 	rd.mnt_idmap = ovl_upper_mnt_idmap(ofs);
++ 	rd.old_parent = c->workdir;
++ 	rd.new_parent = c->destdir;
++ 	rd.flags = 0;
++ 	/* The name may have been taken since lookup, never replace it */
++ 	err = start_renaming_dentry(&rd, LOOKUP_EXCL, temp,
++ 				    &QSTR_LEN(c->destname.name, c->destname.len));
++ 	if (err && err != -EEXIST) {
++ 		/* temp or workdir moved underneath us? map to -EIO */
+++>>>>>>> f635192ad223 (ovl: do not copy up a dentry that was removed)
+  		err = -EIO;
+ +		if (IS_ERR(trap))
+ +			goto out;
+ +		goto unlock;
+ +	} else if (err) {
+ +		goto cleanup;
+  	}
+ -	if (err)
+ -		goto cleanup_unlocked;
+  
+  	err = ovl_copy_up_metadata(c, temp);
+ -	if (!err)
+ -		err = ovl_do_rename_rd(&rd);
+ -	end_renaming(&rd);
+ +	if (err)
+ +		goto cleanup;
+ +
+ +	if (S_ISDIR(c->stat.mode) && c->indexed) {
+ +		err = ovl_create_index(c->dentry, c->origin_fh, temp);
+ +		if (err)
+ +			goto cleanup;
+ +	}
+  
+ +	upper = ovl_lookup_upper(ofs, c->destname.name, c->destdir,
+ +				 c->destname.len);
+ +	err = PTR_ERR(upper);
+ +	if (IS_ERR(upper))
+ +		goto cleanup;
+ +
+ +	err = ovl_do_rename(ofs, wdir, temp, udir, upper, 0);
+ +	dput(upper);
+  	if (err)
+ -		goto cleanup_unlocked;
+ +		goto cleanup;
+  
+  	inode = d_inode(c->dentry);
+  	if (c->metacopy_digest)
+* Unmerged path fs/overlayfs/copy_up.c
