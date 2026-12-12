@@ -1,0 +1,131 @@
+xfs: add a flag to convert unwritten extents without allocating blocks
+
+jira KERNEL-2037
+cve CVE-2026-99677
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Daejun Park <daejun7.park@samsung.com>
+commit f3ca3498dfe624f9b604c934263538a3acd55af5
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/f3ca3498.failed
+
+xfs_bmapi_write() with XFS_BMAPI_CONVERT also allocates blocks for
+holes and delalloc extents in the range. Add XFS_BMAPI_CONVERT_ONLY for
+callers that may only convert already allocated blocks. It stops at a
+hole or delalloc extent, and returns -ENOSR if it stops before mapping
+anything.
+
+Marked for stable because "xfs: refuse a pNFS LAYOUTCOMMIT of a range
+without blocks" needs it.
+
+	Suggested-by: Christoph Hellwig <hch@lst.de>
+Link: https://lore.kernel.org/r/20261013120359.GB2944@lst.de
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Daejun Park <daejun7.park@samsung.com>
+	Reviewed-by: Christoph Hellwig <hch@lst.de>
+	Reviewed-by: Pankaj Raghav <p.raghav@samsung.com>
+	Signed-off-by: Carlos Maiolino <cem@kernel.org>
+(cherry picked from commit f3ca3498dfe624f9b604c934263538a3acd55af5)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/xfs/libxfs/xfs_bmap.h
+diff --cc fs/xfs/libxfs/xfs_bmap.h
+index 6df35e60780d,fb7481e8190c..000000000000
+--- a/fs/xfs/libxfs/xfs_bmap.h
++++ b/fs/xfs/libxfs/xfs_bmap.h
+@@@ -77,17 -76,27 +77,24 @@@ struct xfs_bmalloca 
+   * For bunmapi, this flag unmaps the range without adjusting quota, reducing
+   * refcount, or freeing the blocks.
+   */
+ -#define XFS_BMAPI_REMAP		(1u << 7)
+ +#define XFS_BMAPI_REMAP		0x100
+  
+  /* Map something in the CoW fork. */
+ -#define XFS_BMAPI_COWFORK	(1u << 8)
+ +#define XFS_BMAPI_COWFORK	0x200
+  
+  /* Skip online discard of freed extents */
+ -#define XFS_BMAPI_NODISCARD	(1u << 9)
+ +#define XFS_BMAPI_NODISCARD	0x1000
+  
+  /* Do not update the rmap btree.  Used for reconstructing bmbt from rmapbt. */
+ -#define XFS_BMAPI_NORMAP	(1u << 10)
+ -
+ -/* Try to align allocations to the extent size hint */
+ -#define XFS_BMAPI_EXTSZALIGN	(1u << 11)
+ +#define XFS_BMAPI_NORMAP	0x2000
+  
++ /*
++  * Use with XFS_BMAPI_CONVERT to convert unwritten extents without allocating
++  * blocks. Stop at a hole or a delalloc extent: return the mappings found so
++  * far, or -ENOSR if there are none.
++  */
++ #define XFS_BMAPI_CONVERT_ONLY	(1u << 12)
++ 
+  #define XFS_BMAPI_FLAGS \
+  	{ XFS_BMAPI_ENTIRE,	"ENTIRE" }, \
+  	{ XFS_BMAPI_METADATA,	"METADATA" }, \
+@@@ -99,7 -108,9 +106,13 @@@
+  	{ XFS_BMAPI_REMAP,	"REMAP" }, \
+  	{ XFS_BMAPI_COWFORK,	"COWFORK" }, \
+  	{ XFS_BMAPI_NODISCARD,	"NODISCARD" }, \
+++<<<<<<< HEAD
+ +	{ XFS_BMAPI_NORMAP,	"NORMAP" }
+++=======
++ 	{ XFS_BMAPI_NORMAP,	"NORMAP" },\
++ 	{ XFS_BMAPI_EXTSZALIGN,	"EXTSZALIGN" }, \
++ 	{ XFS_BMAPI_CONVERT_ONLY,	"CONVERT_ONLY" }
+++>>>>>>> f3ca3498dfe6 (xfs: add a flag to convert unwritten extents without allocating blocks)
+  
+  
+  static inline int xfs_bmapi_aflag(int w)
+diff --git a/fs/xfs/libxfs/xfs_bmap.c b/fs/xfs/libxfs/xfs_bmap.c
+index aad4e50da16b..b06322d1f635 100644
+--- a/fs/xfs/libxfs/xfs_bmap.c
++++ b/fs/xfs/libxfs/xfs_bmap.c
+@@ -4297,6 +4297,8 @@ xfs_bmapi_finish(
+  * Returns a negative error code on failure, including -ENOSPC when it could not
+  * allocate any blocks and -ENOSR when it did allocate blocks to convert a
+  * delalloc range, but those blocks were before the passed in range.
++ * With XFS_BMAPI_CONVERT_ONLY, it stops at a hole or a delalloc extent instead
++ * of allocating blocks, and returns -ENOSR if it stops before mapping anything.
+  */
+ int
+ xfs_bmapi_write(
+@@ -4356,6 +4358,8 @@ xfs_bmapi_write(
+ 	 */
+ 	ASSERT((flags & (XFS_BMAPI_PREALLOC | XFS_BMAPI_ZERO)) !=
+ 			(XFS_BMAPI_PREALLOC | XFS_BMAPI_ZERO));
++	ASSERT(!(flags & XFS_BMAPI_CONVERT_ONLY) ||
++	       (flags & XFS_BMAPI_CONVERT));
+ 
+ 	if (XFS_IS_CORRUPT(mp, !xfs_ifork_has_extents(ifp)) ||
+ 	    XFS_TEST_ERROR(false, mp, XFS_ERRTAG_BMAPIFORMAT)) {
+@@ -4404,6 +4408,9 @@ xfs_bmapi_write(
+ 		 * that we found, if any.
+ 		 */
+ 		if (need_alloc || wasdelay) {
++			if (flags & XFS_BMAPI_CONVERT_ONLY)
++				break;
++
+ 			bma.eof = eof;
+ 			bma.conv = !!(flags & XFS_BMAPI_CONVERT);
+ 			bma.wasdel = wasdelay;
+@@ -4498,10 +4505,13 @@ xfs_bmapi_write(
+ 	 *
+ 	 * To avoid a successful return with *nmap set to 0, return the magic
+ 	 * -ENOSR error code for this particular case so that the caller can
+-	 * handle it.
++	 * handle it. The same goes for XFS_BMAPI_CONVERT_ONLY stopping at a
++	 * hole or a delalloc extent at the start of the range, in which case
++	 * nothing has been changed.
+ 	 */
+ 	if (!n) {
+-		ASSERT(bma.nallocs >= *nmap);
++		ASSERT((flags & XFS_BMAPI_CONVERT_ONLY) ? bma.nallocs == 0 :
++							  bma.nallocs >= *nmap);
+ 		return -ENOSR;
+ 	}
+ 	*nmap = n;
+* Unmerged path fs/xfs/libxfs/xfs_bmap.h
