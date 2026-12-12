@@ -1,0 +1,256 @@
+assoc_array: don't chain a new shortcut onto an existing one
+
+jira KERNEL-2032
+cve CVE-2026-99567
+Rebuild_History Non-Buildable kernel-6.12.0-264.25.1.el10_3
+commit-author Linus Torvalds <torvalds@linux-foundation.org>
+commit 48691075b0adc590a6831390723e3603dfca76fc
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.25.1.el10_3/48691075.failed
+
+When a full node's leaves and the new key all share the node's segment,
+assoc_array_insert_into_terminal_node() replaces the node with a
+shortcut to a pair of new nodes.  If the node is itself the target of a
+shortcut, the new shortcut is installed as that shortcut's next node,
+and a shortcut leading to a shortcut is something nothing expects:
+assoc_array_walk() indexes the second one as a node, and
+assoc_array_apply_edit() hits the BUG_ON() in the loop that adjusts
+nr_leaves_on_branch, on that same insertion.
+
+Deletion gets a node there.  When the subtree below a shortcut shrinks
+enough, assoc_array_delete() collapses it into one node below the
+shortcut, and the leaves it collects can all share that node's segment.
+The next key that shares it too takes this path.  Eighteen insertions
+and a deletion are enough: sixteen keys that agree on bits 0-11, one
+that leaves them at bit 8 and is deleted again, and one more that agrees
+with the sixteen.
+
+Have the new shortcut replace the one in front of the node as well.
+assoc_array_insert_shortcut() gives it that shortcut's back pointer and
+parent slot, so the caller installs it where that one was, and excises
+the old shortcut along with the node, which takes a second entry in
+excised_meta[].  The new shortcut's index key comes from the new key up
+to the new skip level, so it covers what the old one did.
+
+Found by a userspace test doing random insertions and deletions on keys
+that share long prefixes; a targeted case builds a shortcut, deletes
+down to the collapse and inserts one more key.
+
+Fixes: 3cb989501c26 ("Add a generic associative array implementation.")
+	Reported-by: Ollrogge <nils-ollrogge@outlook.de>
+Assisted-by: LLM
+	Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+	Tested-by: David Howells <dhowells@redhat.com>
+	Reviewed-by: David Howells <dhowells@redhat.com>
+(cherry picked from commit 48691075b0adc590a6831390723e3603dfca76fc)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	lib/assoc_array.c
+diff --cc lib/assoc_array.c
+index 09a25b462260,834c33e3ddd4..000000000000
+--- a/lib/assoc_array.c
++++ b/lib/assoc_array.c
+@@@ -736,26 -674,29 +736,48 @@@ found_slot_for_multiple_occupancy
+  			}
+  		}
+  	}
+ -}
+  
+++<<<<<<< HEAD
+ +	ptr = node->back_pointer;
+ +	if (!ptr)
+ +		edit->set[0].ptr = &edit->array->root;
+ +	else if (assoc_array_ptr_is_node(ptr))
+ +		edit->set[0].ptr = &assoc_array_ptr_to_node(ptr)->slots[node->parent_slot];
+ +	else
+ +		edit->set[0].ptr = &assoc_array_ptr_to_shortcut(ptr)->next_node;
+ +	edit->excised_meta[0] = assoc_array_node_to_ptr(node);
+ +	pr_devel("<--%s() = ok [split node]\n", __func__);
+ +	return true;
+++=======
++ /*
++  * All the leaves, new and old, want to cluster together in this node in the
++  * same slot, so we have to replace this node with a shortcut to skip over
++  * the identical parts of the key, leading to new_n0.  If the node is the
++  * target of a shortcut, the new one replaces that shortcut as well.  The
++  * caller then splits the leaves between new_n0 and new_n1 at the shortcut's
++  * far end, for which this fills in the segment cache.
++  */
++ static struct assoc_array_shortcut *
++ assoc_array_insert_shortcut(struct assoc_array_edit *edit,
++ 			    const struct assoc_array_ops *ops,
++ 			    const void *index_key,
++ 			    struct assoc_array_node *node, int level,
++ 			    struct assoc_array_node *new_n0)
++ {
++ 	struct assoc_array_shortcut *new_s0;
++ 	unsigned long base_seg, blank;
++ 	size_t keylen;
++ 	int diff, i;
+ -
+ -	/* Firstly we need to work out where the leaves start diverging as a
+++>>>>>>> 48691075b0ad (assoc_array: don't chain a new shortcut onto an existing one)
+ +
+ +all_leaves_cluster_together:
+ +	/* All the leaves, new and old, want to cluster together in this node
+ +	 * in the same slot, so we have to replace this node with a shortcut to
+ +	 * skip over the identical parts of the key and then place a pair of
+ +	 * nodes, one inside the other, at the end of the shortcut and
+ +	 * distribute the keys between them.
+ +	 *
+ +	 * Firstly we need to work out where the leaves start diverging as a
+  	 * bit position into their keys so that we know how big the shortcut
+  	 * needs to be.
+  	 *
+@@@ -779,14 -720,27 +801,28 @@@
+  	keylen = round_up(diff, ASSOC_ARRAY_KEY_CHUNK_SIZE);
+  	keylen >>= ASSOC_ARRAY_KEY_CHUNK_SHIFT;
+  
+ -	new_s0 = kzalloc_flex(*new_s0, index_key, keylen);
+ +	new_s0 = kzalloc(struct_size(new_s0, index_key, keylen), GFP_KERNEL);
+  	if (!new_s0)
+ -		return NULL;
+ +		return false;
+  	edit->new_meta[2] = assoc_array_shortcut_to_ptr(new_s0);
+  
+ +	edit->set[0].to = assoc_array_shortcut_to_ptr(new_s0);
+  	new_s0->back_pointer = node->back_pointer;
+  	new_s0->parent_slot = node->parent_slot;
++ 
++ 	/* A shortcut has to lead to a node, so a node at the end of a shortcut
++ 	 * is replaced together with that shortcut.  The new one holds the index
++ 	 * key from the root, so it covers what the old one did.
++ 	 */
++ 	if (node->back_pointer &&
++ 	    assoc_array_ptr_is_shortcut(node->back_pointer)) {
++ 		struct assoc_array_shortcut *above =
++ 			assoc_array_ptr_to_shortcut(node->back_pointer);
++ 
++ 		new_s0->back_pointer = above->back_pointer;
++ 		new_s0->parent_slot = above->parent_slot;
++ 		edit->excised_meta[1] = node->back_pointer;
++ 	}
+  	new_s0->next_node = assoc_array_node_to_ptr(new_n0);
+  	new_n0->back_pointer = assoc_array_shortcut_to_ptr(new_s0);
+  	new_n0->parent_slot = 0;
+@@@ -815,7 -766,100 +851,104 @@@
+  	base_seg = ops->get_key_chunk(index_key, level);
+  	base_seg >>= level & ASSOC_ARRAY_KEY_CHUNK_MASK;
+  	edit->segment_cache[ASSOC_ARRAY_FAN_OUT] = base_seg & ASSOC_ARRAY_FAN_MASK;
+++<<<<<<< HEAD
+ +	goto do_split_node;
+++=======
++ 	return new_s0;
++ }
++ 
++ /*
++  * Handle insertion into a terminal node.
++  */
++ static bool assoc_array_insert_into_terminal_node(struct assoc_array_edit *edit,
++ 						  const struct assoc_array_ops *ops,
++ 						  const void *index_key,
++ 						  struct assoc_array_walk_result *result)
++ {
++ 	struct assoc_array_shortcut *new_s0;
++ 	struct assoc_array_node *node, *new_n0, *new_n1;
++ 	bool have_meta;
++ 	int level;
++ 
++ 	node	= result->terminal_node.node;
++ 	level	= result->terminal_node.level;
++ 
++ 	pr_devel("-->%s()\n", __func__);
++ 
++ 	/* We arrived at a node which doesn't have an onward node or shortcut
++ 	 * pointer that we have to follow.  This means that (a) the leaf we
++ 	 * want must go here (either by insertion or replacement) or (b) we
++ 	 * need to split this node and insert in one of the fragments.
++ 	 */
++ 	if (assoc_array_insert_in_node(edit, ops, index_key, node)) {
++ 		pr_devel("<--%s() = ok [in node]\n", __func__);
++ 		return true;
++ 	}
++ 
++ 	/* The node has no spare slots - so we're either going to have to split
++ 	 * it or insert another node before it.
++ 	 *
++ 	 * Whatever, we're going to need at least two new nodes - so allocate
++ 	 * those now.  We may also need a new shortcut, but we deal with that
++ 	 * when we need it.
++ 	 */
++ 	new_n0 = kzalloc_obj(struct assoc_array_node);
++ 	if (!new_n0)
++ 		return false;
++ 	edit->new_meta[0] = assoc_array_node_to_ptr(new_n0);
++ 	new_n1 = kzalloc_obj(struct assoc_array_node);
++ 	if (!new_n1)
++ 		return false;
++ 	edit->new_meta[1] = assoc_array_node_to_ptr(new_n1);
++ 
++ 	/* We need to find out how similar the leaves are. */
++ 	pr_devel("no spare slots\n");
++ 	have_meta = assoc_array_fill_segment_cache(edit, ops, node, level);
++ 	edit->segment_cache[ASSOC_ARRAY_FAN_OUT] = result->terminal_node.slot;
++ 
++ 	if (!have_meta && assoc_array_all_one_segment(edit)) {
++ 		/* The node only contains leaves and all the leaves cluster in
++ 		 * the same slot, so we need to insert a shortcut to skip the
++ 		 * common portion of the key and split the node at the
++ 		 * shortcut's far end.  The shortcut goes wherever its back
++ 		 * pointer says, which may be further up than the node.
++ 		 */
++ 		new_s0 = assoc_array_insert_shortcut(edit, ops, index_key,
++ 						     node, level, new_n0);
++ 		if (!new_s0)
++ 			return false;
++ 		edit->set[0].ptr = assoc_array_parent_link(edit->array,
++ 							   new_s0->back_pointer,
++ 							   new_s0->parent_slot);
++ 		edit->set[0].to = assoc_array_shortcut_to_ptr(new_s0);
++ 	} else {
++ 		/* We need to split the current node.  The node must contain
++ 		 * anything from a single leaf (in the one leaf case, this leaf
++ 		 * will cluster with the new leaf) and the rest meta-pointers,
++ 		 * to all leaves, some of which may cluster.
++ 		 *
++ 		 * We need to expel at least two leaves out of a set consisting
++ 		 * of the leaves in the node and the new leaf.  The current meta
++ 		 * pointers can just be copied as they shouldn't cluster with
++ 		 * any of the leaves.  If all the old leaves cluster in one slot
++ 		 * and the new leaf does not, they all go and the new leaf stays.
++ 		 *
++ 		 * We need a new node (n0) to replace the current one and a new
++ 		 * node to take the expelled nodes (n1).
++ 		 */
++ 		new_n0->back_pointer = node->back_pointer;
++ 		new_n0->parent_slot = node->parent_slot;
++ 		edit->set[0].ptr = assoc_array_parent_link(edit->array,
++ 							   new_n0->back_pointer,
++ 							   new_n0->parent_slot);
++ 		edit->set[0].to = assoc_array_node_to_ptr(new_n0);
++ 	}
++ 
++ 	assoc_array_split_node(edit, node, new_n0, new_n1);
++ 	edit->excised_meta[0] = assoc_array_node_to_ptr(node);
++ 	pr_devel("<--%s() = ok [split node]\n", __func__);
++ 	return true;
+++>>>>>>> 48691075b0ad (assoc_array: don't chain a new shortcut onto an existing one)
+  }
+  
+  /*
+diff --git a/include/linux/assoc_array_priv.h b/include/linux/assoc_array_priv.h
+index dca733ef6750..37a9f76e1505 100644
+--- a/include/linux/assoc_array_priv.h
++++ b/include/linux/assoc_array_priv.h
+@@ -80,7 +80,7 @@ struct assoc_array_edit {
+ 	struct assoc_array_ptr		**leaf_p;
+ 	struct assoc_array_ptr		*dead_leaf;
+ 	struct assoc_array_ptr		*new_meta[3];
+-	struct assoc_array_ptr		*excised_meta[1];
++	struct assoc_array_ptr		*excised_meta[2];
+ 	struct assoc_array_ptr		*excised_subtree;
+ 	struct assoc_array_ptr		**set_backpointers[ASSOC_ARRAY_FAN_OUT];
+ 	struct assoc_array_ptr		*set_backpointers_to;
+* Unmerged path lib/assoc_array.c
