@@ -1,0 +1,82 @@
+net: pktgen: fix proc entry use-after-free
+
+jira KERNEL-2037
+cve CVE-2026-74479
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Chengfeng Ye <nicoyip.dev@gmail.com>
+commit 817ff6efdb7f484ea547218e11e17d8e43daa3b4
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/817ff6ef.failed
+
+pktgen_change_name() replaces pkt_dev->entry while holding t->if_lock.
+pktgen_remove_device() removes the same entry before
+_rem_dev_from_if_list() takes that lock.
+
+This allows the following interleaving:
+
+  CPU 0 (NETDEV_CHANGENAME)       CPU 1 (kpktgend)
+  if_lock(t)
+  proc_remove(pkt_dev->entry)
+                                  proc_remove(pkt_dev->entry)
+  pkt_dev->entry = proc_create_data(...)
+  if_unlock(t)
+
+The kthread can pass the stale proc_dir_entry to proc_remove() after the
+rename path has freed it. A reproducer with a widened race window reports:
+
+  BUG: KASAN: slab-use-after-free in proc_remove+0x78/0x80
+  Read of size 8 at addr ffff8881478fea70 by task kpktgend_0/67
+  Call Trace:
+   proc_remove+0x78/0x80
+   pktgen_remove_device.isra.0+0x11c/0x4c0
+   pktgen_thread_worker+0x1214/0x6bc0
+   kthread+0x2c6/0x3b0
+  Allocated by task 95:
+   __proc_create+0x204/0x790
+   proc_create_data+0x72/0xe0
+   pktgen_thread_write+0xd61/0x1510
+  Freed by task 28:
+   kmem_cache_free+0xcb/0x3d0
+   proc_free_inode+0x5b/0x80
+   rcu_core+0x50a/0x1850
+  The buggy address belongs to the object at ffff8881478fea00
+   which belongs to the cache proc_dir_entry of size 192
+
+Move proc_remove() into the if_lock-protected list removal helper. Keep it
+before list_del_rcu() to preserve the ordering required by add_device().
+The rename path must then finish replacing the entry before removal, or
+it observes that the device is no longer on the list.
+
+Fixes: 39df232f1a9b ("[PKTGEN]: fix device name handling")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Chengfeng Ye <nicoyip.dev@gmail.com>
+	Reviewed-by: Simon Horman <horms@kernel.org>
+Link: https://patch.msgid.link/20260719145740.2888967-1-nicoyip.dev@gmail.com
+	Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 817ff6efdb7f484ea547218e11e17d8e43daa3b4)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	net/core/pktgen.c
+diff --cc net/core/pktgen.c
+index e791962b909f,ee64f3012321..000000000000
+--- a/net/core/pktgen.c
++++ b/net/core/pktgen.c
+@@@ -3773,10 -4000,8 +3774,15 @@@ static int pktgen_remove_device(struct 
+  
+  	/* Remove proc before if_list entry, because add_device uses
+  	 * list to determine if interface already exist, avoid race
+++<<<<<<< HEAD
+ +	 * with proc_create_data() */
+ +	proc_remove(pkt_dev->entry);
+ +
+ +	/* And update the thread if_list */
+++=======
++ 	 * with proc_create_data()
++ 	 */
+++>>>>>>> 817ff6efdb7f (net: pktgen: fix proc entry use-after-free)
+  	_rem_dev_from_if_list(t, pkt_dev);
+  
+  #ifdef CONFIG_XFRM
+* Unmerged path net/core/pktgen.c
