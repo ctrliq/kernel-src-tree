@@ -1,0 +1,430 @@
+netfilter: nf_tables: make nft_object rhltable per table
+
+jira KERNEL-2037
+cve CVE-2026-74565
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Pablo Neira Ayuso <pablo@netfilter.org>
+commit f4f699790590bd0896c48a71e9232a65198f92f0
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/f4f69979.failed
+
+The nft_object rhltable is global, this allows for accessing objects
+that are being dismangled from lookup path by other existing netns.
+Given the nft_obj_destroy() releases the object inmediately, this might
+lead to use-after-free of these objects that are being released.
+Make the existing rhltable per table to address this issue to deal with
+with the nft_rcv_nl_event() path too.
+
+Update nft_obj_lookup() to take the table as non-const, otherwise,
+compiler complains when passing the objname_ht to rhltable_lookup().
+
+Fixes: 4d44175aa5bb ("netfilter: nf_tables: handle nft_object lookups via rhltable")
+	Suggested-by: Florian Westphal <fw@strlen.de>
+	Signed-off-by: Pablo Neira Ayuso <pablo@netfilter.org>
+(cherry picked from commit f4f699790590bd0896c48a71e9232a65198f92f0)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	net/netfilter/nf_tables_api.c
+diff --cc net/netfilter/nf_tables_api.c
+index 94113c425dc3,af357f6c5070..000000000000
+--- a/net/netfilter/nf_tables_api.c
++++ b/net/netfilter/nf_tables_api.c
+@@@ -1168,11 -1652,15 +1170,13 @@@ static int nf_tables_newtable(struct ne
+  	if (err < 0)
+  		goto err_trans;
+  
+ -	list_add_tail_rcu(&table->list, &nft_net->tables);
+ +	list_add_tail_rcu(&table->list, &net->nft.tables);
+  	return 0;
+  err_trans:
++ 	rhltable_destroy(&table->objname_ht);
++ err_obj_ht:
+  	rhltable_destroy(&table->chains_ht);
+  err_chain_ht:
+ -	kfree(table->udata);
+ -err_table_udata:
+  	kfree(table->name);
+  err_strdup:
+  	kfree(table);
+@@@ -1314,14 -1817,16 +1318,22 @@@ static int nf_tables_deltable(struct ne
+  	return nft_flush_table(&ctx);
+  }
+  
+ -static void nf_tables_table_destroy(struct nft_table *table)
+ +static void nf_tables_table_destroy(struct nft_ctx *ctx)
+  {
+ -	if (WARN_ON(table->use > 0))
+ +	if (WARN_ON(ctx->table->use > 0))
+  		return;
+  
+++<<<<<<< HEAD
+ +	rhltable_destroy(&ctx->table->chains_ht);
+ +	kfree(ctx->table->name);
+ +	kfree(ctx->table);
+++=======
++ 	rhltable_destroy(&table->chains_ht);
++ 	rhltable_destroy(&table->objname_ht);
++ 	kfree(table->name);
++ 	kfree(table->udata);
++ 	kfree(table);
+++>>>>>>> f4f699790590 (netfilter: nf_tables: make nft_object rhltable per table)
+  }
+  
+  void nft_register_chain_type(const struct nft_chain_type *ctype)
+@@@ -6356,12 -8385,12 +6368,12 @@@ static int nf_tables_newobj(struct net 
+  
+  	err = nft_trans_obj_add(&ctx, NFT_MSG_NEWOBJ, obj);
+  	if (err < 0)
+ -		goto err_trans;
+ +		goto err3;
+  
+- 	err = rhltable_insert(&nft_objname_ht, &obj->rhlhead,
++ 	err = rhltable_insert(&table->objname_ht, &obj->rhlhead,
+  			      nft_objname_ht_params);
+  	if (err < 0)
+ -		goto err_obj_ht;
+ +		goto err4;
+  
+  	list_add_tail_rcu(&obj->list, &table->objects);
+  
+@@@ -6532,19 -8564,18 +6544,27 @@@ static int nf_tables_dump_obj_done(stru
+  	return 0;
+  }
+  
+ -/* Caller must hold rcu read lock or transaction mutex */
+ -static struct sk_buff *
+ -nf_tables_getobj_single(u32 portid, const struct nfnl_info *info,
+ -			const struct nlattr * const nla[], bool reset)
+ +/* called with rcu_read_lock held */
+ +static int nf_tables_getobj(struct net *net, struct sock *nlsk,
+ +			    struct sk_buff *skb, const struct nlmsghdr *nlh,
+ +			    const struct nlattr * const nla[],
+ +			    struct netlink_ext_ack *extack)
+  {
+++<<<<<<< HEAD
+ +	const struct nfgenmsg *nfmsg = nlmsg_data(nlh);
+ +	u8 genmask = nft_genmask_cur(net);
+ +	int family = nfmsg->nfgen_family;
+ +	const struct nft_table *table;
+++=======
++ 	struct netlink_ext_ack *extack = info->extack;
++ 	u8 genmask = nft_genmask_cur(info->net);
++ 	u8 family = info->nfmsg->nfgen_family;
++ 	struct net *net = info->net;
++ 	struct nft_table *table;
+++>>>>>>> f4f699790590 (netfilter: nf_tables: make nft_object rhltable per table)
+  	struct nft_object *obj;
+  	struct sk_buff *skb2;
+ +	bool reset = false;
+  	u32 objtype;
+  	int err;
+  
+@@@ -8462,15 -11128,30 +8482,22 @@@ static int nf_tables_commit(struct net 
+  			}
+  			break;
+  		case NFT_MSG_DELOBJ:
+++<<<<<<< HEAD
+ +			nft_obj_del(nft_trans_obj(trans));
+ +			nf_tables_obj_notify(&trans->ctx, nft_trans_obj(trans),
+ +					     NFT_MSG_DELOBJ);
+++=======
++ 		case NFT_MSG_DESTROYOBJ:
++ 			nft_obj_del(table, nft_trans_obj(trans));
++ 			nf_tables_obj_notify(&ctx, nft_trans_obj(trans),
++ 					     trans->msg_type);
+++>>>>>>> f4f699790590 (netfilter: nf_tables: make nft_object rhltable per table)
+  			break;
+  		case NFT_MSG_NEWFLOWTABLE:
+ -			if (nft_trans_flowtable_update(trans)) {
+ -				nft_trans_flowtable(trans)->data.flags =
+ -					nft_trans_flowtable_flags(trans);
+ -				nf_tables_flowtable_notify(&ctx,
+ -							   nft_trans_flowtable(trans),
+ -							   &nft_trans_flowtable_hooks(trans),
+ -							   NULL,
+ -							   NFT_MSG_NEWFLOWTABLE);
+ -				list_splice_rcu(&nft_trans_flowtable_hooks(trans),
+ -						&nft_trans_flowtable(trans)->hook_list);
+ -			} else {
+ -				nft_clear(net, nft_trans_flowtable(trans));
+ -				nf_tables_flowtable_notify(&ctx,
+ -							   nft_trans_flowtable(trans),
+ -							   NULL,
+ -							   NULL,
+ -							   NFT_MSG_NEWFLOWTABLE);
+ -			}
+ +			nft_clear(net, nft_trans_flowtable(trans));
+ +			nf_tables_flowtable_notify(&trans->ctx,
+ +						   nft_trans_flowtable(trans),
+ +						   NFT_MSG_NEWFLOWTABLE);
+  			nft_trans_destroy(trans);
+  			break;
+  		case NFT_MSG_DELFLOWTABLE:
+@@@ -8672,11 -11417,11 +8699,16 @@@ static int __nf_tables_abort(struct ne
+  			break;
+  		case NFT_MSG_NEWOBJ:
+  			if (nft_trans_obj_update(trans)) {
+ -				nft_obj_destroy(&ctx, nft_trans_obj_newobj(trans));
+ +				nft_obj_destroy(&trans->ctx, nft_trans_obj_newobj(trans));
+  				nft_trans_destroy(trans);
+  			} else {
+++<<<<<<< HEAD
+ +				nft_use_dec_restore(&trans->ctx.table->use);
+ +				nft_obj_del(nft_trans_obj(trans));
+++=======
++ 				nft_use_dec_restore(&table->use);
++ 				nft_obj_del(table, nft_trans_obj(trans));
+++>>>>>>> f4f699790590 (netfilter: nf_tables: make nft_object rhltable per table)
+  			}
+  			break;
+  		case NFT_MSG_DELOBJ:
+@@@ -9219,43 -12021,116 +9251,128 @@@ static void __nft_release_tables(struc
+  		.family	= NFPROTO_NETDEV,
+  	};
+  
+++<<<<<<< HEAD
+ +	list_for_each_entry_safe(table, nt, &net->nft.tables, list) {
+ +		ctx.family = table->family;
+ +		ctx.table = table;
+ +		list_for_each_entry(chain, &table->chains, list) {
+ +			ctx.chain = chain;
+ +			list_for_each_entry_safe(rule, nr, &chain->rules, list) {
+ +				list_del(&rule->list);
+ +				nft_use_dec(&chain->use);
+ +				nf_tables_rule_release(&ctx, rule);
+++=======
++ 	ctx.family = table->family;
++ 	ctx.table = table;
++ 	list_for_each_entry(chain, &table->chains, list) {
++ 		if (nft_chain_binding(chain))
++ 			continue;
++ 
++ 		ctx.chain = chain;
++ 		list_for_each_entry_safe(rule, nr, &chain->rules, list) {
++ 			list_del(&rule->list);
++ 			nft_use_dec(&chain->use);
++ 			nf_tables_rule_release(&ctx, rule);
++ 		}
++ 	}
++ 	list_for_each_entry_safe(flowtable, nf, &table->flowtables, list) {
++ 		list_del(&flowtable->list);
++ 		nft_use_dec(&table->use);
++ 		nf_tables_flowtable_destroy(flowtable);
++ 	}
++ 	list_for_each_entry_safe(set, ns, &table->sets, list) {
++ 		list_del(&set->list);
++ 		nft_use_dec(&table->use);
++ 		if (set->flags & (NFT_SET_MAP | NFT_SET_OBJECT))
++ 			nft_map_deactivate(&ctx, set);
++ 
++ 		nft_set_destroy(&ctx, set);
++ 	}
++ 	list_for_each_entry_safe(obj, ne, &table->objects, list) {
++ 		nft_obj_del(table, obj);
++ 		nft_use_dec(&table->use);
++ 		nft_obj_destroy(&ctx, obj);
++ 	}
++ 	list_for_each_entry_safe(chain, nc, &table->chains, list) {
++ 		nft_chain_del(chain);
++ 		nft_use_dec(&table->use);
++ 		nf_tables_chain_destroy(chain);
++ 	}
++ 	nf_tables_table_destroy(table);
++ }
++ 
++ static void __nft_release_tables(struct net *net)
++ {
++ 	struct nftables_pernet *nft_net = nft_pernet(net);
++ 	struct nft_table *table, *nt;
++ 
++ 	list_for_each_entry_safe(table, nt, &nft_net->tables, list) {
++ 		if (nft_table_has_owner(table))
++ 			continue;
++ 
++ 		list_del(&table->list);
++ 
++ 		__nft_release_table(net, table);
++ 	}
++ }
++ 
++ static int nft_rcv_nl_event(struct notifier_block *this, unsigned long event,
++ 			    void *ptr)
++ {
++ 	struct nft_table *table, *to_delete[8];
++ 	struct nftables_pernet *nft_net;
++ 	struct netlink_notify *n = ptr;
++ 	struct net *net = n->net;
++ 	unsigned int deleted;
++ 	bool restart = false;
++ 	unsigned int gc_seq;
++ 
++ 	if (event != NETLINK_URELEASE || n->protocol != NETLINK_NETFILTER)
++ 		return NOTIFY_DONE;
++ 
++ 	nft_net = nft_pernet(net);
++ 	deleted = 0;
++ 	mutex_lock(&nft_net->commit_mutex);
++ 
++ 	gc_seq = nft_gc_seq_begin(nft_net);
++ 
++ 	nf_tables_trans_destroy_flush_work(net);
++ again:
++ 	list_for_each_entry(table, &nft_net->tables, list) {
++ 		if (nft_table_has_owner(table) &&
++ 		    n->portid == table->nlpid) {
++ 			if (table->flags & NFT_TABLE_F_PERSIST) {
++ 				table->flags &= ~NFT_TABLE_F_OWNER;
++ 				continue;
+++>>>>>>> f4f699790590 (netfilter: nf_tables: make nft_object rhltable per table)
+  			}
+ -			__nft_release_hook(net, table);
+ -			list_del_rcu(&table->list);
+ -			to_delete[deleted++] = table;
+ -			if (deleted >= ARRAY_SIZE(to_delete))
+ -				break;
+  		}
+ +		list_for_each_entry_safe(flowtable, nf, &table->flowtables, list) {
+ +			list_del(&flowtable->list);
+ +			nft_use_dec(&table->use);
+ +			nf_tables_flowtable_destroy(flowtable);
+ +		}
+ +		list_for_each_entry_safe(set, ns, &table->sets, list) {
+ +			list_del(&set->list);
+ +			nft_use_dec(&table->use);
+ +			nft_set_destroy(&ctx, set);
+ +		}
+ +		list_for_each_entry_safe(obj, ne, &table->objects, list) {
+ +			nft_obj_del(obj);
+ +			nft_use_dec(&table->use);
+ +			nft_obj_destroy(&ctx, obj);
+ +		}
+ +		list_for_each_entry_safe(chain, nc, &table->chains, list) {
+ +			ctx.chain = chain;
+ +			nft_chain_del(chain);
+ +			nft_use_dec(&table->use);
+ +			nf_tables_chain_destroy(&ctx);
+ +		}
+ +		list_del(&table->list);
+ +		nf_tables_table_destroy(&ctx);
+  	}
+ -	if (deleted) {
+ -		restart = deleted >= ARRAY_SIZE(to_delete);
+ -		synchronize_rcu();
+ -		while (deleted)
+ -			__nft_release_table(net, to_delete[--deleted]);
+ -
+ -		if (restart)
+ -			goto again;
+ -	}
+ -	nft_gc_seq_end(nft_net, gc_seq);
+ -
+ -	mutex_unlock(&nft_net->commit_mutex);
+ -
+ -	return NOTIFY_DONE;
+  }
+  
+ -static struct notifier_block nft_nl_notifier = {
+ -	.notifier_call  = nft_rcv_nl_event,
+ -};
+ -
+  static int __net_init nf_tables_init_net(struct net *net)
+  {
+  	struct nftables_pernet *nft_net = nft_pernet(net);
+@@@ -9336,15 -12228,15 +9453,18 @@@ static int __init nf_tables_module_init
+  
+  	err = register_netdevice_notifier(&nf_tables_flowtable_notifier);
+  	if (err < 0)
+ -		goto err_netdev_notifier;
+ +		goto err3;
+  
+ -	err = nft_offload_init();
+++<<<<<<< HEAD
+ +	err = rhltable_init(&nft_objname_ht, &nft_objname_ht_params);
+  	if (err < 0)
+ -		goto err_offload;
+ +		goto err4;
+  
+ -	err = netlink_register_notifier(&nft_nl_notifier);
+++=======
+++>>>>>>> f4f699790590 (netfilter: nf_tables: make nft_object rhltable per table)
+ +	err = nft_offload_init();
+  	if (err < 0)
+ -		goto err_netlink_notifier;
+ +		goto err5;
+  
+  	/* must be last */
+  	err = nfnetlink_subsys_register(&nf_tables_subsys);
+@@@ -9354,17 -12246,18 +9474,21 @@@
+  	nft_chain_route_init();
+  
+  	return err;
+ -
+ -err_nfnl_subsys:
+ -	netlink_unregister_notifier(&nft_nl_notifier);
+ -err_netlink_notifier:
+ +err6:
+  	nft_offload_exit();
+++<<<<<<< HEAD
+ +err5:
+ +	rhltable_destroy(&nft_objname_ht);
+ +err4:
+++=======
++ err_offload:
+++>>>>>>> f4f699790590 (netfilter: nf_tables: make nft_object rhltable per table)
+  	unregister_netdevice_notifier(&nf_tables_flowtable_notifier);
+ -err_netdev_notifier:
+ +err3:
+  	nf_tables_core_module_exit();
+ -err_core_module:
+ +err2:
+  	nft_chain_filter_fini();
+ -err_chain_filter:
+ +err1:
+  	unregister_pernet_subsys(&nf_tables_net_ops);
+  	return err;
+  }
+@@@ -9376,12 -12270,9 +9500,11 @@@ static void __exit nf_tables_module_exi
+  	unregister_netdevice_notifier(&nf_tables_flowtable_notifier);
+  	nft_chain_filter_fini();
+  	nft_chain_route_fini();
+ +	nf_tables_trans_destroy_flush_work();
+  	unregister_pernet_subsys(&nf_tables_net_ops);
+  	cancel_work_sync(&trans_gc_work);
+ +	cancel_work_sync(&trans_destroy_work);
+  	rcu_barrier();
+- 	rhltable_destroy(&nft_objname_ht);
+  	nf_tables_core_module_exit();
+  }
+  
+diff --git a/include/net/netfilter/nf_tables.h b/include/net/netfilter/nf_tables.h
+index 13068cd3669a..5e03bee53e9c 100644
+--- a/include/net/netfilter/nf_tables.h
++++ b/include/net/netfilter/nf_tables.h
+@@ -1088,6 +1088,7 @@ static inline void nft_use_inc_restore(u32 *use)
+  *	@sets: sets in the table
+  *	@objects: stateful objects in the table
+  *	@flowtables: flow tables in the table
++ *	@objname_ht: hashtable for objects lookup by name
+  *	@hgenerator: handle generator state
+  *	@handle: table handle
+  *	@use: number of chain references to this table
+@@ -1103,6 +1104,7 @@ struct nft_table {
+ 	struct list_head		sets;
+ 	struct list_head		objects;
+ 	struct list_head		flowtables;
++	struct rhltable			objname_ht;
+ 	u64				hgenerator;
+ 	u64				handle;
+ 	u32				use;
+@@ -1165,7 +1167,7 @@ static inline void *nft_obj_data(const struct nft_object *obj)
+ #define nft_expr_obj(expr)	*((struct nft_object **)nft_expr_priv(expr))
+ 
+ struct nft_object *nft_obj_lookup(const struct net *net,
+-				  const struct nft_table *table,
++				  struct nft_table *table,
+ 				  const struct nlattr *nla, u32 objtype,
+ 				  u8 genmask);
+ 
+* Unmerged path net/netfilter/nf_tables_api.c
