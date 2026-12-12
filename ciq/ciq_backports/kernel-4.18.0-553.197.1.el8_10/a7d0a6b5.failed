@@ -1,0 +1,98 @@
+RDMA/irdma: Add a refcount to track user ring MR associations
+
+jira KERNEL-2037
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Jacob Moroni <jmoroni@google.com>
+commit a7d0a6b58256a77566e9088a99e1594bf35821ec
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/a7d0a6b5.failed
+
+User QP/CQ/SRQ rings are registered with the normal reg_mr
+mechanism prior to creating the actual QP/CQ/SRQ object. In
+order to prevent userspace from deregistering these special MRs
+while the child object still exists, a refcount will be used.
+
+This commit adds the refcount and logic to reject a dereg_mr
+with active references. Subsequent commits will add logic to
+bump this refcount when the user QP/CQ/SRQ objects are created.
+
+	Signed-off-by: Jacob Moroni <jmoroni@google.com>
+Link: https://patch.msgid.link/20260618201458.875740-3-jmoroni@google.com
+	Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit a7d0a6b58256a77566e9088a99e1594bf35821ec)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/infiniband/hw/irdma/verbs.c
+diff --cc drivers/infiniband/hw/irdma/verbs.c
+index 28e07cdf2450,3dd9b4991a42..000000000000
+--- a/drivers/infiniband/hw/irdma/verbs.c
++++ b/drivers/infiniband/hw/irdma/verbs.c
+@@@ -3053,27 -3936,33 +3056,48 @@@ static bool irdma_del_memlist(struct ir
+  {
+  	struct irdma_pbl *iwpbl = &iwmr->iwpbl;
+  	unsigned long flags;
+++<<<<<<< HEAD
+++=======
++ 	spinlock_t *lock;
++ 	bool in_use = false;
+++>>>>>>> a7d0a6b58256 (RDMA/irdma: Add a refcount to track user ring MR associations)
+  
+  	switch (iwmr->type) {
+  	case IRDMA_MEMREG_TYPE_CQ:
+ -		lock = &ucontext->cq_reg_mem_list_lock;
+ +		spin_lock_irqsave(&ucontext->cq_reg_mem_list_lock, flags);
+ +		if (iwpbl->on_list) {
+ +			iwpbl->on_list = false;
+ +			list_del(&iwpbl->list);
+ +		}
+ +		spin_unlock_irqrestore(&ucontext->cq_reg_mem_list_lock, flags);
+  		break;
+  	case IRDMA_MEMREG_TYPE_QP:
+ -		lock = &ucontext->qp_reg_mem_list_lock;
+ -		break;
+ -	case IRDMA_MEMREG_TYPE_SRQ:
+ -		lock = &ucontext->srq_reg_mem_list_lock;
+ +		spin_lock_irqsave(&ucontext->qp_reg_mem_list_lock, flags);
+ +		if (iwpbl->on_list) {
+ +			iwpbl->on_list = false;
+ +			list_del(&iwpbl->list);
+ +		}
+ +		spin_unlock_irqrestore(&ucontext->qp_reg_mem_list_lock, flags);
+  		break;
+  	default:
+++<<<<<<< HEAD
+ +		break;
+ +	}
+++=======
++ 		return false;
++ 	}
++ 
++ 	spin_lock_irqsave(lock, flags);
++ 	if (!refcount_dec_if_one(&iwmr->user_ring_refs)) {
++ 		in_use = true;
++ 	} else if (iwpbl->on_list) {
++ 		iwpbl->on_list = false;
++ 		list_del(&iwpbl->list);
++ 	}
++ 	spin_unlock_irqrestore(lock, flags);
++ 
++ 	return in_use;
+++>>>>>>> a7d0a6b58256 (RDMA/irdma: Add a refcount to track user ring MR associations)
+  }
+  
+  /**
+* Unmerged path drivers/infiniband/hw/irdma/verbs.c
+diff --git a/drivers/infiniband/hw/irdma/verbs.h b/drivers/infiniband/hw/irdma/verbs.h
+index dd95e65e54b5..68a2f6c92af3 100644
+--- a/drivers/infiniband/hw/irdma/verbs.h
++++ b/drivers/infiniband/hw/irdma/verbs.h
+@@ -107,6 +107,7 @@ struct irdma_mr {
+ 	u64 len;
+ 	u64 pgaddrmem[IRDMA_MAX_SAVED_PHY_PGADDR];
+ 	struct irdma_pbl iwpbl;
++	refcount_t user_ring_refs;
+ };
+ 
+ struct irdma_cq {
