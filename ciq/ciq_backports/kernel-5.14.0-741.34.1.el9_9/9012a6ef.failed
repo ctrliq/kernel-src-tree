@@ -1,0 +1,97 @@
+smb: client: don't let the mfsymlinks probe overwrite an earlier error
+
+jira KERNEL-2027
+Rebuild_History Non-Buildable kernel-5.14.0-741.34.1.el9_9
+commit-author Yashvardhan Saraf <bobmcd@tuta.io>
+commit 9012a6ef4cd42ac549ba596821848541ce5b3926
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.34.1.el9_9/9012a6ef.failed
+
+Commit 7c4bf530aefa ("smb: client: avoid breaking the file lease when
+probing mfsymlinks") switched the Minshall+French symlink probe in
+cifs_get_fattr() and smb311_posix_get_fattr() from storing its result in
+a throw-away 'tmprc' to assigning it to 'rc':
+
+	if (sbflags & CIFS_MOUNT_MF_SYMLINKS) {
+		rc = cifs_check_mf_symlink(...);
+	}
+
+At that point 'rc' may already hold an error from the reparse point
+handling above (reparse_info_to_fattr() or the reparse handling in
+smb311_posix_get_fattr()), which fills in the fattr and still returns
+the error. cifs_check_mf_symlink() returns 0 for everything that does
+not look like an mfsymlink (it only fails with -ENOMEM), so the earlier
+error is lost.
+
+Example, on a mount with "mfsymlinks": the server returns a malformed
+symlink reparse point and parse_reparse_point() fails with -EIO.
+reparse_info_to_fattr() still fills the fattr afterwards, with the mode
+taken from the reparse tag (S_IFLNK) and no target. The probe is skipped
+by couldbe_mf_symlink() and returns 0, so the caller sees success. A new
+lookup then instantiates a symlink without a target (readlink() fails
+with -EOPNOTSUPP instead of the lookup failing), and a revalidation
+keeps serving the previously cached target. Before the commit above the
+probe result was ignored, so without the cifsacl and modefromsid mount
+options the reparse error was returned.
+
+With those options the same error can already be overwritten by the
+following cifs_acl_to_fattr() assignment in cifs_get_fattr(). That is
+older than the commit above and is not addressed here.
+
+Only run the probe when no error has been seen so far, so that the
+earlier error is returned as it was before.
+
+This issue was found by manual code review with the help of an AI coding
+assistant (Claude Opus 5.5), which also drafted this patch. It has been
+compile-tested with W=1 and smatch on x86_64 allmodconfig (no new
+warnings; smatch reports the same two pre-existing warnings in this file
+before and after). It has not been runtime-tested and no reproducer was
+built: the failure needs a server returning a malformed reparse point on
+an mfsymlinks mount.
+
+Fixes: 7c4bf530aefa ("smb: client: avoid breaking the file lease when probing mfsymlinks")
+	Signed-off-by: Yashvardhan Saraf <bobmcd@tuta.io>
+	Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+(cherry picked from commit 9012a6ef4cd42ac549ba596821848541ce5b3926)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/smb/client/inode.c
+diff --cc fs/smb/client/inode.c
+index 4eeb4019c3f6,70f3a86014a5..000000000000
+--- a/fs/smb/client/inode.c
++++ b/fs/smb/client/inode.c
+@@@ -1414,9 -1440,9 +1414,15 @@@ handle_mnt_opt
+  
+  
+  	/* check for Minshall+French symlinks */
+++<<<<<<< HEAD
+ +	if (sbflags & CIFS_MOUNT_MF_SYMLINKS) {
+ +		tmprc = check_mf_symlink(xid, tcon, cifs_sb, fattr, full_path);
+ +		cifs_dbg(FYI, "check_mf_symlink: %d\n", tmprc);
+++=======
++ 	if (!rc && (sbflags & CIFS_MOUNT_MF_SYMLINKS)) {
++ 		rc = cifs_check_mf_symlink(xid, tcon, cifs_sb, full_path,
++ 					   *inode, fattr);
+++>>>>>>> 9012a6ef4cd4 (smb: client: don't let the mfsymlinks probe overwrite an earlier error)
+  	}
+  
+  out:
+@@@ -1514,9 -1540,9 +1520,15 @@@ static int smb311_posix_get_fattr(struc
+  	 * 3. Tweak fattr based on mount options
+  	 */
+  	/* check for Minshall+French symlinks */
+++<<<<<<< HEAD
+ +	if (cifs_sb_flags(cifs_sb) & CIFS_MOUNT_MF_SYMLINKS) {
+ +		tmprc = check_mf_symlink(xid, tcon, cifs_sb, fattr, full_path);
+ +		cifs_dbg(FYI, "check_mf_symlink: %d\n", tmprc);
+++=======
++ 	if (!rc && (cifs_sb_flags(cifs_sb) & CIFS_MOUNT_MF_SYMLINKS)) {
++ 		rc = cifs_check_mf_symlink(xid, tcon, cifs_sb, full_path,
++ 					   inode, fattr);
+++>>>>>>> 9012a6ef4cd4 (smb: client: don't let the mfsymlinks probe overwrite an earlier error)
+  	}
+  
+  out:
+* Unmerged path fs/smb/client/inode.c

@@ -1,0 +1,1849 @@
+smb: client: fix busy dentry on unmount from persistent handle reopen
+
+jira KERNEL-2027
+Rebuild_History Non-Buildable kernel-5.14.0-741.34.1.el9_9
+commit-author Siddharth Chintamaneni <sidchintamaneni@gmail.com>
+commit 340ca61e9d31c31403013dc9190550d615844828
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.34.1.el9_9/340ca61e.failed
+
+During unmount, cifs_kill_sb() waits on cifs_sb->outstanding_rreq for
+in-flight netfs I/O requests and oplock breaks to complete before
+flushing serverclose_wq and fileinfo_put_wq.
+
+While cifs_kill_sb() is waiting on outstanding_rreq, any cifsFileInfo
+referenced by an in-flight request (req->cfile) remains on
+tcon->openFileList. On a mount using persistent handles, if a reconnect
+runs on cifsiod_wq during this window, smb2_reconnect_server() calls
+cifs_reopen_persistent_handles(), which walks tcon->openFileList and
+takes a new reference on open_file via cifsFileInfo_get() to reopen the
+handle over the network:
+
+  Thread 1 (umount)      Thread 2 (cifsiod_wq)    Thread 3 (workers)
+  -----------------      ---------------------    ------------------
+  cifs_kill_sb()
+  wait(outstanding_rreq)
+    [blocks: rreq == 1]
+                         smb2_reconnect_server()
+                         cifs_reopen_persistent_handles()
+                           finds open_file on list
+                           cifsFileInfo_get(open_file)
+                           [cfile->count: 1 -> 2]
+                           cifs_reopen_file()
+                                                  cifs_free_request()
+                                                    cifsFileInfo_put()
+                                                    [cfile->count: 2 -> 1]
+                                                    dec(outstanding_rreq)
+    [wakes: rreq == 0]
+  flush(serverclose_wq)
+  flush(fileinfo_put_wq)
+  kill_anon_super(sb)
+    -> generic_shutdown_super()
+       BUG: Dentry still in use (1)
+       VFS: Busy inodes after unmount!
+
+Fix this by incrementing cifs_sb->outstanding_rreq when
+cifs_reopen_persistent_handles() takes a reference on open_file and
+decrementing it after cifsFileInfo_put(open_file), so wait_var_event()
+in cifs_kill_sb() waits for any in-progress persistent handle reopen to
+finish and queue its final put before draining fileinfo_put_wq.
+
+Fixes: 340cea84f691 ("cifs: open files should not hold ref on superblock")
+	Cc: stable@vger.kernel.org
+	Reported-by: Adam Kim <adamkim@microsoft.com>
+	Signed-off-by: Siddharth Chintamaneni <sidchintamaneni@gmail.com>
+	Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+(cherry picked from commit 340ca61e9d31c31403013dc9190550d615844828)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/smb/client/file.c
+diff --cc fs/smb/client/file.c
+index e83bc8e3dff3,d272320436b3..000000000000
+--- a/fs/smb/client/file.c
++++ b/fs/smb/client/file.c
+@@@ -896,1450 -1087,407 +896,1463 @@@ out
+  	return rc;
+  }
+  
+ -static bool
+ -cifs_has_mand_locks(struct cifsInodeInfo *cinode)
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +static int cifs_push_posix_locks(struct cifsFileInfo *cfile);
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +
+ +/*
+ + * Try to reacquire byte range locks that were released when session
+ + * to server was lost.
+ + */
+ +static int
+ +cifs_relock_file(struct cifsFileInfo *cfile)
+  {
+ -	struct cifs_fid_locks *cur;
+ -	bool has_locks = false;
+ +	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
+ +	struct cifs_tcon *tcon = tlink_tcon(cfile->tlink);
+ +	int rc = 0;
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +	struct cifs_sb_info *cifs_sb = CIFS_SB(cinode);
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+  
+ -	down_read(&cinode->lock_sem);
+ -	list_for_each_entry(cur, &cinode->llist, llist) {
+ -		if (!list_empty(&cur->locks)) {
+ -			has_locks = true;
+ -			break;
+ -		}
+ +	down_read_nested(&cinode->lock_sem, SINGLE_DEPTH_NESTING);
+ +	if (cinode->can_cache_brlcks) {
+ +		/* can cache locks - no need to relock */
+ +		up_read(&cinode->lock_sem);
+ +		return rc;
+  	}
+ +
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +	if (cap_unix(tcon->ses) &&
+ +	    (CIFS_UNIX_FCNTL_CAP & le64_to_cpu(tcon->fsUnixInfo.Capability)) &&
+ +	    ((cifs_sb_flags(cifs_sb) & CIFS_MOUNT_NOPOSIXBRL) == 0))
+ +		rc = cifs_push_posix_locks(cfile);
+ +	else
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +		rc = tcon->ses->server->ops->push_mand_locks(cfile);
+ +
+  	up_read(&cinode->lock_sem);
+ -	return has_locks;
+ +	return rc;
+  }
+  
+ -void
+ -cifs_down_write(struct rw_semaphore *sem)
+ +static int
+ +cifs_reopen_file(struct cifsFileInfo *cfile, bool can_flush)
+  {
+ -	while (!down_write_trylock(sem))
+ -		msleep(10);
+ -}
+ -
+ -static void cifsFileInfo_put_work(struct work_struct *work);
+ -void serverclose_work(struct work_struct *work);
+ +	int rc = -EACCES;
+ +	unsigned int xid;
+ +	__u32 oplock;
+ +	struct cifs_sb_info *cifs_sb;
+ +	struct cifs_tcon *tcon;
+ +	struct TCP_Server_Info *server;
+ +	struct cifsInodeInfo *cinode;
+ +	struct inode *inode;
+ +	void *page;
+ +	const char *full_path;
+ +	int desired_access;
+ +	int disposition = FILE_OPEN;
+ +	int create_options = CREATE_NOT_DIR;
+ +	struct cifs_open_parms oparms;
+ +	int rdwr_for_fscache = 0;
+  
+ -struct cifsFileInfo *cifs_new_fileinfo(struct cifs_fid *fid, struct file *file,
+ -				       struct tcon_link *tlink, __u32 oplock,
+ -				       const char *symlink_target)
+ -{
+ -	struct dentry *dentry = file_dentry(file);
+ -	struct inode *inode = d_inode(dentry);
+ -	struct cifsInodeInfo *cinode = CIFS_I(inode);
+ -	struct cifsFileInfo *cfile;
+ -	struct cifs_fid_locks *fdlocks;
+ -	struct cifs_tcon *tcon = tlink_tcon(tlink);
+ -	struct TCP_Server_Info *server = tcon->ses->server;
+ +	xid = get_xid();
+ +	mutex_lock(&cfile->fh_mutex);
+ +	if (!cfile->invalidHandle) {
+ +		mutex_unlock(&cfile->fh_mutex);
+ +		free_xid(xid);
+ +		return 0;
+ +	}
+  
+ -	cfile = kzalloc_obj(struct cifsFileInfo);
+ -	if (cfile == NULL)
+ -		return cfile;
+ +	inode = d_inode(cfile->dentry);
+ +	cifs_sb = CIFS_SB(inode->i_sb);
+ +	tcon = tlink_tcon(cfile->tlink);
+ +	server = tcon->ses->server;
+  
+ -	fdlocks = kzalloc_obj(struct cifs_fid_locks);
+ -	if (!fdlocks) {
+ -		kfree(cfile);
+ -		return NULL;
+ +	/*
+ +	 * Can not grab rename sem here because various ops, including those
+ +	 * that already have the rename sem can end up causing writepage to get
+ +	 * called and if the server was down that means we end up here, and we
+ +	 * can never tell if the caller already has the rename_sem.
+ +	 */
+ +	page = alloc_dentry_path();
+ +	full_path = build_path_from_dentry(cfile->dentry, page);
+ +	if (IS_ERR(full_path)) {
+ +		mutex_unlock(&cfile->fh_mutex);
+ +		free_dentry_path(page);
+ +		free_xid(xid);
+ +		return PTR_ERR(full_path);
+  	}
+  
+ -	if (symlink_target) {
+ -		cfile->symlink_target = kstrdup(symlink_target, GFP_KERNEL);
+ -		if (!cfile->symlink_target) {
+ -			kfree(fdlocks);
+ -			kfree(cfile);
+ -			return NULL;
+ -		}
+ -	}
+ +	cifs_dbg(FYI, "inode = 0x%p file flags 0x%x for %s\n",
+ +		 inode, cfile->f_flags, full_path);
+  
+ -	INIT_LIST_HEAD(&fdlocks->locks);
+ -	fdlocks->cfile = cfile;
+ -	cfile->llist = fdlocks;
+ +	if (tcon->ses->server->oplocks)
+ +		oplock = REQ_OPLOCK;
+ +	else
+ +		oplock = 0;
+  
+ -	cfile->count = 1;
+ -	cfile->pid = current->tgid;
+ -	cfile->uid = current_fsuid();
+ -	cfile->dentry = dget(dentry);
+ -	cfile->f_flags = file->f_flags;
+ -	cfile->invalidHandle = false;
+ -	cfile->deferred_close_scheduled = false;
+ -	cfile->status_file_deleted = file->f_flags & O_TMPFILE;
+ -	cfile->tlink = cifs_get_tlink(tlink);
+ -	INIT_WORK(&cfile->oplock_break, cifs_oplock_break);
+ -	INIT_WORK(&cfile->put, cifsFileInfo_put_work);
+ -	INIT_WORK(&cfile->serverclose, serverclose_work);
+ -	INIT_DELAYED_WORK(&cfile->deferred, smb2_deferred_work_close);
+ -	mutex_init(&cfile->fh_mutex);
+ -	spin_lock_init(&cfile->file_info_lock);
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +	if (tcon->unix_ext && cap_unix(tcon->ses) &&
+ +	    (CIFS_UNIX_POSIX_PATH_OPS_CAP &
+ +				le64_to_cpu(tcon->fsUnixInfo.Capability))) {
+ +		/*
+ +		 * O_CREAT, O_EXCL and O_TRUNC already had their effect on the
+ +		 * original open. Must mask them off for a reopen.
+ +		 */
+ +		unsigned int oflags = cfile->f_flags &
+ +						~(O_CREAT | O_EXCL | O_TRUNC);
+  
+ -	/*
+ -	 * If the server returned a read oplock and we have mandatory brlocks,
+ -	 * set oplock level to None.
+ -	 */
+ -	if (server->ops->is_read_op(oplock) && cifs_has_mand_locks(cinode)) {
+ -		cifs_dbg(FYI, "Reset oplock val from read to None due to mand locks\n");
+ -		oplock = 0;
+ +		rc = cifs_posix_open(full_path, NULL, inode->i_sb,
+ +				     cifs_sb->ctx->file_mode /* ignored */,
+ +				     oflags, &oplock, &cfile->fid.netfid, xid);
+ +		if (rc == 0) {
+ +			cifs_dbg(FYI, "posix reopen succeeded\n");
+ +			oparms.reconnect = true;
+ +			goto reopen_success;
+ +		}
+ +		/*
+ +		 * fallthrough to retry open the old way on errors, especially
+ +		 * in the reconnect path it is important to retry hard
+ +		 */
+  	}
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+  
+ -	cifs_down_write(&cinode->lock_sem);
+ -	list_add(&fdlocks->llist, &cinode->llist);
+ -	up_write(&cinode->lock_sem);
+ +	/* If we're caching, we need to be able to fill in around partial writes. */
+ +	if (cifs_fscache_enabled(inode) && (cfile->f_flags & O_ACCMODE) == O_WRONLY)
+ +		rdwr_for_fscache = 1;
+  
+ -	spin_lock(&tcon->open_file_lock);
+ -	if (fid->pending_open->oplock != CIFS_OPLOCK_NO_CHANGE && oplock)
+ -		oplock = fid->pending_open->oplock;
+ -	list_del(&fid->pending_open->olist);
+ +	desired_access = cifs_convert_flags(cfile->f_flags, rdwr_for_fscache);
+ +	create_options |= cifs_open_create_options(cfile->f_flags,
+ +						   create_options);
+  
+ -	list_add(&cfile->tlist, &tcon->openFileList);
+ -	atomic_inc(&tcon->num_local_opens);
+ +	if (server->ops->get_lease_key)
+ +		server->ops->get_lease_key(inode, &cfile->fid);
+  
+ -	/* if readable file instance put first in list*/
+ -	spin_lock(&cinode->open_file_lock);
+ -	if (file->f_flags & O_TMPFILE)
+ -		set_bit(CIFS_INO_TMPFILE, &cinode->flags);
+ -	fid->purge_cache = false;
+ -	server->ops->set_fid(cfile, fid, oplock);
+ +retry_open:
+ +	oparms = (struct cifs_open_parms) {
+ +		.tcon = tcon,
+ +		.cifs_sb = cifs_sb,
+ +		.desired_access = desired_access,
+ +		.create_options = cifs_create_options(cifs_sb, create_options),
+ +		.disposition = disposition,
+ +		.path = full_path,
+ +		.fid = &cfile->fid,
+ +		.reconnect = true,
+ +	};
+ +
+ +	/*
+ +	 * Can not refresh inode by passing in file_info buf to be returned by
+ +	 * ops->open and then calling get_inode_info with returned buf since
+ +	 * file might have write behind data that needs to be flushed and server
+ +	 * version of file size can be stale. If we knew for sure that inode was
+ +	 * not dirty locally we could do this.
+ +	 */
+ +	rc = server->ops->open(xid, &oparms, &oplock, NULL);
+ +	if (rc == -ENOENT && oparms.reconnect == false) {
+ +		/* durable handle timeout is expired - open the file again */
+ +		rc = server->ops->open(xid, &oparms, &oplock, NULL);
+ +		/* indicate that we need to relock the file */
+ +		oparms.reconnect = true;
+ +	}
+ +	if (rc == -EACCES && rdwr_for_fscache == 1) {
+ +		desired_access = cifs_convert_flags(cfile->f_flags, 0);
+ +		rdwr_for_fscache = 2;
+ +		goto retry_open;
+ +	}
+ +
+ +	if (rc) {
+ +		mutex_unlock(&cfile->fh_mutex);
+ +		cifs_dbg(FYI, "cifs_reopen returned 0x%x\n", rc);
+ +		cifs_dbg(FYI, "oplock: %d\n", oplock);
+ +		goto reopen_error_exit;
+ +	}
+ +
+ +	if (rdwr_for_fscache == 2)
+ +		cifs_invalidate_cache(inode, FSCACHE_INVAL_DIO_WRITE);
+ +
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +reopen_success:
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +	cfile->invalidHandle = false;
+ +	mutex_unlock(&cfile->fh_mutex);
+ +	cinode = CIFS_I(inode);
+ +
+ +	if (can_flush) {
+ +		rc = filemap_write_and_wait(inode->i_mapping);
+ +		if (!is_interrupt_error(rc))
+ +			mapping_set_error(inode->i_mapping, rc);
+ +
+ +		if (tcon->posix_extensions) {
+ +			rc = smb311_posix_get_inode_info(&inode, full_path,
+ +							 NULL, inode->i_sb, xid);
+ +		} else if (tcon->unix_ext) {
+ +			rc = cifs_get_inode_info_unix(&inode, full_path,
+ +						      inode->i_sb, xid);
+ +		} else {
+ +			rc = cifs_get_inode_info(&inode, full_path, NULL,
+ +						 inode->i_sb, xid, NULL);
+ +		}
+ +	}
+ +	/*
+ +	 * Else we are writing out data to server already and could deadlock if
+ +	 * we tried to flush data, and since we do not know if we have data that
+ +	 * would invalidate the current end of file on the server we can not go
+ +	 * to the server to get the new inode info.
+ +	 */
+ +
+ +	/*
+ +	 * If the server returned a read oplock and we have mandatory brlocks,
+ +	 * set oplock level to None.
+ +	 */
+ +	if (server->ops->is_read_op(oplock) && cifs_has_mand_locks(cinode)) {
+ +		cifs_dbg(FYI, "Reset oplock val from read to None due to mand locks\n");
+ +		oplock = 0;
+ +	}
+ +
+ +	scoped_guard(spinlock, &cinode->open_file_lock)
+ +		server->ops->set_fid(cfile, &cfile->fid, oplock);
+ +	if (oparms.reconnect)
+ +		cifs_relock_file(cfile);
+ +
+ +reopen_error_exit:
+ +	free_dentry_path(page);
+ +	free_xid(xid);
+ +	return rc;
+ +}
+ +
+ +void smb2_deferred_work_close(struct work_struct *work)
+ +{
+ +	struct cifsFileInfo *cfile = container_of(work,
+ +			struct cifsFileInfo, deferred.work);
+ +	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
+ +
+ +	spin_lock(&cinode->deferred_lock);
+ +	cifs_del_deferred_close(cfile);
+ +	cfile->deferred_close_scheduled = false;
+ +	spin_unlock(&cinode->deferred_lock);
+ +	_cifsFileInfo_put(cfile, true, false);
+ +}
+ +
+ +static bool
+ +smb2_can_defer_close(struct inode *inode, struct cifs_deferred_close *dclose)
+ +{
+ +	struct cifs_sb_info *cifs_sb = CIFS_SB(inode->i_sb);
+ +	struct cifsInodeInfo *cinode = CIFS_I(inode);
+ +	unsigned int oplock = READ_ONCE(cinode->oplock);
+ +
+ +	return cifs_sb->ctx->closetimeo && cinode->lease_granted && dclose &&
+ +		(oplock == CIFS_CACHE_RHW_FLG || oplock == CIFS_CACHE_RH_FLG) &&
+ +		!test_bit(CIFS_INO_CLOSE_ON_LOCK, &cinode->flags);
+ +
+ +}
+ +
+ +int cifs_close(struct inode *inode, struct file *file)
+ +{
+ +	struct cifsFileInfo *cfile;
+ +	struct cifsInodeInfo *cinode = CIFS_I(inode);
+ +	struct cifs_sb_info *cifs_sb = CIFS_SB(inode->i_sb);
+ +	struct cifs_deferred_close *dclose;
+ +	struct cifs_tcon *tcon;
+ +
+ +	cifs_fscache_unuse_inode_cookie(inode, file->f_mode & FMODE_WRITE);
+ +
+ +	if (file->private_data != NULL) {
+ +		cfile = file->private_data;
+ +		file->private_data = NULL;
+ +		dclose = kmalloc(sizeof(struct cifs_deferred_close), GFP_KERNEL);
+ +		if ((cfile->status_file_deleted == false) &&
+ +		    (smb2_can_defer_close(inode, dclose))) {
+ +			if (test_and_clear_bit(CIFS_INO_MODIFIED_ATTR, &cinode->flags)) {
+ +				inode->i_mtime = inode_set_ctime_current(inode);
+ +			}
+ +			spin_lock(&cinode->deferred_lock);
+ +			cifs_add_deferred_close(cfile, dclose);
+ +			if (cfile->deferred_close_scheduled &&
+ +			    delayed_work_pending(&cfile->deferred)) {
+ +				/*
+ +				 * If there is no pending work, mod_delayed_work queues new work.
+ +				 * So, Increase the ref count to avoid use-after-free.
+ +				 */
+ +				if (!mod_delayed_work(deferredclose_wq,
+ +						&cfile->deferred, cifs_sb->ctx->closetimeo))
+ +					cifsFileInfo_get(cfile);
+ +			} else {
+ +				/* Deferred close for files */
+ +				tcon = tlink_tcon(cfile->tlink);
+ +				trace_smb3_close_cached(tcon->tid, tcon->ses->Suid,
+ +						cfile->fid.persistent_fid,
+ +						cifs_sb->ctx->closetimeo);
+ +				/*
+ +				 * Each queued execution owns one reference.
+ +				 * If nothing was queued, the reference of
+ +				 * the closing file is dropped below.
+ +				 */
+ +				if (queue_delayed_work(deferredclose_wq,
+ +						       &cfile->deferred,
+ +						       cifs_sb->ctx->closetimeo)) {
+ +					cfile->deferred_close_scheduled = true;
+ +					spin_unlock(&cinode->deferred_lock);
+ +					return 0;
+ +				}
+ +			}
+ +			spin_unlock(&cinode->deferred_lock);
+ +			_cifsFileInfo_put(cfile, true, false);
+ +		} else {
+ +			_cifsFileInfo_put(cfile, true, false);
+ +			kfree(dclose);
+ +		}
+ +	}
+ +
+ +	/* return code from the ->release op is always ignored */
+ +	return 0;
+ +}
+ +
+ +void
+ +cifs_reopen_persistent_handles(struct cifs_tcon *tcon)
+ +{
+ +	struct cifsFileInfo *open_file, *tmp;
+++	struct cifs_sb_info *cifs_sb;
+ +	LIST_HEAD(tmp_list);
+ +
+ +	if (!tcon->use_persistent || !tcon->need_reopen_files)
+ +		return;
+ +
+ +	tcon->need_reopen_files = false;
+ +
+ +	cifs_dbg(FYI, "Reopen persistent handles\n");
+ +
+ +	/* list all files open on tree connection, reopen resilient handles  */
+ +	spin_lock(&tcon->open_file_lock);
+ +	list_for_each_entry(open_file, &tcon->openFileList, tlist) {
+ +		if (!open_file->invalidHandle)
+ +			continue;
+++		cifs_sb = CIFS_SB(open_file->dentry);
+ +		cifsFileInfo_get(open_file);
+++		atomic_inc(&cifs_sb->outstanding_rreq);
+ +		list_add_tail(&open_file->rlist, &tmp_list);
+ +	}
+ +	spin_unlock(&tcon->open_file_lock);
+ +
+ +	list_for_each_entry_safe(open_file, tmp, &tmp_list, rlist) {
+++<<<<<<< HEAD
+ +		if (cifs_reopen_file(open_file, false /* do not flush */))
+++=======
+++		cifs_sb = CIFS_SB(open_file->dentry);
+++		/* do not flush */
+++		rc = cifs_reopen_file(open_file, false,
+++				      CIFS_REOPEN_BOUND | CIFS_REOPEN_NOWAIT);
+++		if (rc) {
+++>>>>>>> 340ca61e9d31 (smb: client: fix busy dentry on unmount from persistent handle reopen)
+ +			tcon->need_reopen_files = true;
+ +		list_del_init(&open_file->rlist);
+ +		cifsFileInfo_put(open_file);
+++		if (atomic_dec_and_test(&cifs_sb->outstanding_rreq))
+++			wake_up_var(&cifs_sb->outstanding_rreq);
+ +	}
+ +}
+ +
+ +int cifs_closedir(struct inode *inode, struct file *file)
+ +{
+ +	int rc = 0;
+ +	unsigned int xid;
+ +	struct cifsFileInfo *cfile = file->private_data;
+ +	struct cifs_tcon *tcon;
+ +	struct TCP_Server_Info *server;
+ +	char *buf;
+ +
+ +	cifs_dbg(FYI, "Closedir inode = 0x%p\n", inode);
+ +
+ +	if (cfile == NULL)
+ +		return rc;
+ +
+ +	xid = get_xid();
+ +	tcon = tlink_tcon(cfile->tlink);
+ +	server = tcon->ses->server;
+ +
+ +	cifs_dbg(FYI, "Freeing private data in close dir\n");
+ +	spin_lock(&cfile->file_info_lock);
+ +	if (server->ops->dir_needs_close(cfile)) {
+ +		cfile->invalidHandle = true;
+ +		spin_unlock(&cfile->file_info_lock);
+ +		if (server->ops->close_dir)
+ +			rc = server->ops->close_dir(xid, tcon, &cfile->fid);
+ +		else
+ +			rc = -ENOSYS;
+ +		cifs_dbg(FYI, "Closing uncompleted readdir with rc %d\n", rc);
+ +		/* not much we can do if it fails anyway, ignore rc */
+ +		rc = 0;
+ +	} else
+ +		spin_unlock(&cfile->file_info_lock);
+ +
+ +	buf = cfile->srch_inf.ntwrk_buf_start;
+ +	if (buf) {
+ +		cifs_dbg(FYI, "closedir free smb buf in srch struct\n");
+ +		cfile->srch_inf.ntwrk_buf_start = NULL;
+ +		if (cfile->srch_inf.smallBuf)
+ +			cifs_small_buf_release(buf);
+ +		else if (cfile->srch_inf.is_dynamic_buf)
+ +			kfree(buf);
+ +		else
+ +			cifs_buf_release(buf);
+ +	}
+ +
+ +	cifs_put_tlink(cfile->tlink);
+ +	kfree(file->private_data);
+ +	file->private_data = NULL;
+ +	/* BB can we lock the filestruct while this is going on? */
+ +	free_xid(xid);
+ +	return rc;
+ +}
+ +
+ +static struct cifsLockInfo *
+ +cifs_lock_init(__u64 offset, __u64 length, __u8 type, __u16 flags)
+ +{
+ +	struct cifsLockInfo *lock =
+ +		kmalloc(sizeof(struct cifsLockInfo), GFP_KERNEL);
+ +	if (!lock)
+ +		return lock;
+ +	lock->offset = offset;
+ +	lock->length = length;
+ +	lock->type = type;
+ +	lock->pid = current->tgid;
+ +	lock->flags = flags;
+ +	INIT_LIST_HEAD(&lock->blist);
+ +	init_waitqueue_head(&lock->block_q);
+ +	return lock;
+ +}
+ +
+ +void
+ +cifs_del_lock_waiters(struct cifsLockInfo *lock)
+ +{
+ +	struct cifsLockInfo *li, *tmp;
+ +	list_for_each_entry_safe(li, tmp, &lock->blist, blist) {
+ +		list_del_init(&li->blist);
+ +		wake_up(&li->block_q);
+ +	}
+ +}
+ +
+ +#define CIFS_LOCK_OP	0
+ +#define CIFS_READ_OP	1
+ +#define CIFS_WRITE_OP	2
+ +
+ +/* @rw_check : 0 - no op, 1 - read, 2 - write */
+ +static bool
+ +cifs_find_fid_lock_conflict(struct cifs_fid_locks *fdlocks, __u64 offset,
+ +			    __u64 length, __u8 type, __u16 flags,
+ +			    struct cifsFileInfo *cfile,
+ +			    struct cifsLockInfo **conf_lock, int rw_check)
+ +{
+ +	struct cifsLockInfo *li;
+ +	struct cifsFileInfo *cur_cfile = fdlocks->cfile;
+ +	struct TCP_Server_Info *server = tlink_tcon(cfile->tlink)->ses->server;
+ +
+ +	list_for_each_entry(li, &fdlocks->locks, llist) {
+ +		if (offset + length <= li->offset ||
+ +		    offset >= li->offset + li->length)
+ +			continue;
+ +		if (rw_check != CIFS_LOCK_OP && current->tgid == li->pid &&
+ +		    server->ops->compare_fids(cfile, cur_cfile)) {
+ +			/* shared lock prevents write op through the same fid */
+ +			if (!(li->type & server->vals->shared_lock_type) ||
+ +			    rw_check != CIFS_WRITE_OP)
+ +				continue;
+ +		}
+ +		if ((type & server->vals->shared_lock_type) &&
+ +		    ((server->ops->compare_fids(cfile, cur_cfile) &&
+ +		     current->tgid == li->pid) || type == li->type))
+ +			continue;
+ +		if (rw_check == CIFS_LOCK_OP &&
+ +		    (flags & FL_OFDLCK) && (li->flags & FL_OFDLCK) &&
+ +		    server->ops->compare_fids(cfile, cur_cfile))
+ +			continue;
+ +		if (conf_lock)
+ +			*conf_lock = li;
+ +		trace_smb3_lock_conflict(cfile->fid.persistent_fid,
+ +					 offset, length, type,
+ +					 li->offset, li->length, li->type, li->pid);
+ +		return true;
+ +	}
+ +	return false;
+ +}
+ +
+ +bool
+ +cifs_find_lock_conflict(struct cifsFileInfo *cfile, __u64 offset, __u64 length,
+ +			__u8 type, __u16 flags,
+ +			struct cifsLockInfo **conf_lock, int rw_check)
+ +{
+ +	bool rc = false;
+ +	struct cifs_fid_locks *cur;
+ +	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
+ +
+ +	list_for_each_entry(cur, &cinode->llist, llist) {
+ +		rc = cifs_find_fid_lock_conflict(cur, offset, length, type,
+ +						 flags, cfile, conf_lock,
+ +						 rw_check);
+ +		if (rc)
+ +			break;
+ +	}
+ +
+ +	return rc;
+ +}
+ +
+ +/*
+ + * Check if there is another lock that prevents us to set the lock (mandatory
+ + * style). If such a lock exists, update the flock structure with its
+ + * properties. Otherwise, set the flock type to F_UNLCK if we can cache brlocks
+ + * or leave it the same if we can't. Returns 0 if we don't need to request to
+ + * the server or 1 otherwise.
+ + */
+ +static int
+ +cifs_lock_test(struct cifsFileInfo *cfile, __u64 offset, __u64 length,
+ +	       __u8 type, struct file_lock *flock)
+ +{
+ +	int rc = 0;
+ +	struct cifsLockInfo *conf_lock;
+ +	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
+ +	struct TCP_Server_Info *server = tlink_tcon(cfile->tlink)->ses->server;
+ +	bool exist;
+ +
+ +	down_read(&cinode->lock_sem);
+ +
+ +	exist = cifs_find_lock_conflict(cfile, offset, length, type,
+ +					flock->fl_flags, &conf_lock,
+ +					CIFS_LOCK_OP);
+ +	if (exist) {
+ +		flock->fl_start = conf_lock->offset;
+ +		flock->fl_end = conf_lock->offset + conf_lock->length - 1;
+ +		flock->fl_pid = conf_lock->pid;
+ +		if (conf_lock->type & server->vals->shared_lock_type)
+ +			flock->fl_type = F_RDLCK;
+ +		else
+ +			flock->fl_type = F_WRLCK;
+ +	} else if (!cinode->can_cache_brlcks)
+ +		rc = 1;
+ +	else
+ +		flock->fl_type = F_UNLCK;
+ +
+ +	up_read(&cinode->lock_sem);
+ +	return rc;
+ +}
+ +
+ +static void
+ +cifs_lock_add(struct cifsFileInfo *cfile, struct cifsLockInfo *lock)
+ +{
+ +	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
+ +	cifs_down_write(&cinode->lock_sem);
+ +	list_add_tail(&lock->llist, &cfile->llist->locks);
+ +	up_write(&cinode->lock_sem);
+ +}
+ +
+ +/*
+ + * Set the byte-range lock (mandatory style). Returns:
+ + * 1) 0, if we set the lock and don't need to request to the server;
+ + * 2) 1, if no locks prevent us but we need to request to the server;
+ + * 3) -EACCES, if there is a lock that prevents us and wait is false.
+ + */
+ +static int
+ +cifs_lock_add_if(struct cifsFileInfo *cfile, struct cifsLockInfo *lock,
+ +		 bool wait, unsigned int xid)
+ +{
+ +	struct cifsLockInfo *conf_lock;
+ +	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
+ +	bool exist;
+ +	int rc = 0;
+ +
+ +try_again:
+ +	exist = false;
+ +	cifs_down_write(&cinode->lock_sem);
+ +
+ +	exist = cifs_find_lock_conflict(cfile, lock->offset, lock->length,
+ +					lock->type, lock->flags, &conf_lock,
+ +					CIFS_LOCK_OP);
+ +	if (!exist && cinode->can_cache_brlcks) {
+ +		struct cifs_tcon *tcon = tlink_tcon(cfile->tlink);
+ +
+ +		list_add_tail(&lock->llist, &cfile->llist->locks);
+ +		trace_smb3_lock_cached(xid, cfile->fid.persistent_fid,
+ +				       tcon->tid, tcon->ses->Suid,
+ +				       lock->offset, lock->length,
+ +				       lock->type, 1, 0);
+ +		up_write(&cinode->lock_sem);
+ +		return rc;
+ +	}
+ +
+ +	if (!exist)
+ +		rc = 1;
+ +	else if (!wait)
+ +		rc = -EACCES;
+ +	else {
+ +		list_add_tail(&lock->blist, &conf_lock->blist);
+ +		up_write(&cinode->lock_sem);
+ +		rc = wait_event_interruptible(lock->block_q,
+ +					(lock->blist.prev == &lock->blist) &&
+ +					(lock->blist.next == &lock->blist));
+ +		if (!rc)
+ +			goto try_again;
+ +		cifs_down_write(&cinode->lock_sem);
+ +		list_del_init(&lock->blist);
+ +	}
+ +
+ +	up_write(&cinode->lock_sem);
+ +	return rc;
+ +}
+ +
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +/*
+ + * Check if there is another lock that prevents us to set the lock (posix
+ + * style). If such a lock exists, update the flock structure with its
+ + * properties. Otherwise, set the flock type to F_UNLCK if we can cache brlocks
+ + * or leave it the same if we can't. Returns 0 if we don't need to request to
+ + * the server or 1 otherwise.
+ + */
+ +static int
+ +cifs_posix_lock_test(struct file *file, struct file_lock *flock)
+ +{
+ +	int rc = 0;
+ +	struct cifsInodeInfo *cinode = CIFS_I(file_inode(file));
+ +	unsigned char saved_type = flock->fl_type;
+ +
+ +	if ((flock->fl_flags & FL_POSIX) == 0)
+ +		return 1;
+ +
+ +	down_read(&cinode->lock_sem);
+ +	posix_test_lock(file, flock);
+ +
+ +	if (flock->fl_type == F_UNLCK && !cinode->can_cache_brlcks) {
+ +		flock->fl_type = saved_type;
+ +		rc = 1;
+ +	}
+ +
+ +	up_read(&cinode->lock_sem);
+ +	return rc;
+ +}
+ +
+ +/*
+ + * Set the byte-range lock (posix style). Returns:
+ + * 1) <0, if the error occurs while setting the lock;
+ + * 2) 0, if we set the lock and don't need to request to the server;
+ + * 3) FILE_LOCK_DEFERRED, if we will wait for some other file_lock;
+ + * 4) FILE_LOCK_DEFERRED + 1, if we need to request to the server.
+ + */
+ +static int
+ +cifs_posix_lock_set(struct file *file, struct file_lock *flock)
+ +{
+ +	struct cifsInodeInfo *cinode = CIFS_I(file_inode(file));
+ +	int rc = FILE_LOCK_DEFERRED + 1;
+ +
+ +	if ((flock->fl_flags & FL_POSIX) == 0)
+ +		return rc;
+ +
+ +	cifs_down_write(&cinode->lock_sem);
+ +	if (!cinode->can_cache_brlcks) {
+ +		up_write(&cinode->lock_sem);
+ +		return rc;
+ +	}
+ +
+ +	rc = posix_lock_file(file, flock, NULL);
+ +	up_write(&cinode->lock_sem);
+ +	return rc;
+ +}
+ +
+ +int
+ +cifs_push_mandatory_locks(struct cifsFileInfo *cfile)
+ +{
+ +	unsigned int xid;
+ +	int rc = 0, stored_rc;
+ +	struct cifsLockInfo *li, *tmp;
+ +	struct cifs_tcon *tcon;
+ +	unsigned int num, max_num, max_buf;
+ +	LOCKING_ANDX_RANGE *buf, *cur;
+ +	static const int types[] = {
+ +		LOCKING_ANDX_LARGE_FILES,
+ +		LOCKING_ANDX_SHARED_LOCK | LOCKING_ANDX_LARGE_FILES
+ +	};
+ +	int i;
+ +
+ +	xid = get_xid();
+ +	tcon = tlink_tcon(cfile->tlink);
+ +
+ +	/*
+ +	 * Accessing maxBuf is racy with cifs_reconnect - need to store value
+ +	 * and check it before using.
+ +	 */
+ +	max_buf = tcon->ses->server->maxBuf;
+ +	if (max_buf < (sizeof(struct smb_hdr) + sizeof(LOCKING_ANDX_RANGE))) {
+ +		free_xid(xid);
+ +		return -EINVAL;
+ +	}
+ +
+ +	BUILD_BUG_ON(sizeof(struct smb_hdr) + sizeof(LOCKING_ANDX_RANGE) >
+ +		     PAGE_SIZE);
+ +	max_buf = min_t(unsigned int, max_buf - sizeof(struct smb_hdr),
+ +			PAGE_SIZE);
+ +	max_num = (max_buf - sizeof(struct smb_hdr)) /
+ +						sizeof(LOCKING_ANDX_RANGE);
+ +	buf = kcalloc(max_num, sizeof(LOCKING_ANDX_RANGE), GFP_KERNEL);
+ +	if (!buf) {
+ +		free_xid(xid);
+ +		return -ENOMEM;
+ +	}
+ +
+ +	for (i = 0; i < 2; i++) {
+ +		cur = buf;
+ +		num = 0;
+ +		list_for_each_entry_safe(li, tmp, &cfile->llist->locks, llist) {
+ +			if (li->type != types[i])
+ +				continue;
+ +			cur->Pid = cpu_to_le16(li->pid);
+ +			cur->LengthLow = cpu_to_le32((u32)li->length);
+ +			cur->LengthHigh = cpu_to_le32((u32)(li->length>>32));
+ +			cur->OffsetLow = cpu_to_le32((u32)li->offset);
+ +			cur->OffsetHigh = cpu_to_le32((u32)(li->offset>>32));
+ +			if (++num == max_num) {
+ +				stored_rc = cifs_lockv(xid, tcon,
+ +						       cfile->fid.netfid,
+ +						       (__u8)li->type, 0, num,
+ +						       buf);
+ +				if (stored_rc)
+ +					rc = stored_rc;
+ +				cur = buf;
+ +				num = 0;
+ +			} else
+ +				cur++;
+ +		}
+ +
+ +		if (num) {
+ +			stored_rc = cifs_lockv(xid, tcon, cfile->fid.netfid,
+ +					       (__u8)types[i], 0, num, buf);
+ +			if (stored_rc)
+ +				rc = stored_rc;
+ +		}
+ +	}
+ +
+ +	kfree(buf);
+ +	free_xid(xid);
+ +	return rc;
+ +}
+ +
+ +static __u32
+ +hash_lockowner(fl_owner_t owner)
+ +{
+ +	return cifs_lock_secret ^ hash32_ptr((const void *)owner);
+ +}
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +
+ +struct lock_to_push {
+ +	struct list_head llist;
+ +	__u64 offset;
+ +	__u64 length;
+ +	__u32 pid;
+ +	__u16 netfid;
+ +	__u8 type;
+ +};
+ +
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +static int
+ +cifs_push_posix_locks(struct cifsFileInfo *cfile)
+ +{
+ +	struct inode *inode = d_inode(cfile->dentry);
+ +	struct cifs_tcon *tcon = tlink_tcon(cfile->tlink);
+ +	struct file_lock *flock;
+ +	struct file_lock_context *flctx = locks_inode_context(inode);
+ +	unsigned int count = 0, i;
+ +	int rc = 0, xid, type;
+ +	struct list_head locks_to_send, *el;
+ +	struct lock_to_push *lck, *tmp;
+ +	__u64 length;
+ +
+ +	xid = get_xid();
+ +
+ +	if (!flctx)
+ +		goto out;
+ +
+ +	spin_lock(&flctx->flc_lock);
+ +	list_for_each(el, &flctx->flc_posix) {
+ +		count++;
+ +	}
+ +	spin_unlock(&flctx->flc_lock);
+ +
+ +	INIT_LIST_HEAD(&locks_to_send);
+ +
+ +	/*
+ +	 * Allocating count locks is enough because no FL_POSIX locks can be
+ +	 * added to the list while we are holding cinode->lock_sem that
+ +	 * protects locking operations of this inode.
+ +	 */
+ +	for (i = 0; i < count; i++) {
+ +		lck = kmalloc(sizeof(struct lock_to_push), GFP_KERNEL);
+ +		if (!lck) {
+ +			rc = -ENOMEM;
+ +			goto err_out;
+ +		}
+ +		list_add_tail(&lck->llist, &locks_to_send);
+ +	}
+ +
+ +	el = locks_to_send.next;
+ +	spin_lock(&flctx->flc_lock);
+ +	list_for_each_entry(flock, &flctx->flc_posix, fl_list) {
+ +		if (el == &locks_to_send) {
+ +			/*
+ +			 * The list ended. We don't have enough allocated
+ +			 * structures - something is really wrong.
+ +			 */
+ +			cifs_dbg(VFS, "Can't push all brlocks!\n");
+ +			break;
+ +		}
+ +		length = cifs_flock_len(flock);
+ +		if (flock->fl_type == F_RDLCK || flock->fl_type == F_SHLCK)
+ +			type = CIFS_RDLCK;
+ +		else
+ +			type = CIFS_WRLCK;
+ +		lck = list_entry(el, struct lock_to_push, llist);
+ +		lck->pid = hash_lockowner(flock->fl_owner);
+ +		lck->netfid = cfile->fid.netfid;
+ +		lck->length = length;
+ +		lck->type = type;
+ +		lck->offset = flock->fl_start;
+ +	}
+ +	spin_unlock(&flctx->flc_lock);
+ +
+ +	list_for_each_entry_safe(lck, tmp, &locks_to_send, llist) {
+ +		int stored_rc;
+ +
+ +		stored_rc = CIFSSMBPosixLock(xid, tcon, lck->netfid, lck->pid,
+ +					     lck->offset, lck->length, NULL,
+ +					     lck->type, 0);
+ +		if (stored_rc)
+ +			rc = stored_rc;
+ +		list_del(&lck->llist);
+ +		kfree(lck);
+ +	}
+ +
+ +out:
+ +	free_xid(xid);
+ +	return rc;
+ +err_out:
+ +	list_for_each_entry_safe(lck, tmp, &locks_to_send, llist) {
+ +		list_del(&lck->llist);
+ +		kfree(lck);
+ +	}
+ +	goto out;
+ +}
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +
+ +static int
+ +cifs_push_locks(struct cifsFileInfo *cfile)
+ +{
+ +	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
+ +	struct cifs_tcon *tcon = tlink_tcon(cfile->tlink);
+ +	int rc = 0;
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +	struct cifs_sb_info *cifs_sb = CIFS_SB(cinode);
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +
+ +	/* we are going to update can_cache_brlcks here - need a write access */
+ +	cifs_down_write(&cinode->lock_sem);
+ +	if (!cinode->can_cache_brlcks) {
+ +		up_write(&cinode->lock_sem);
+ +		return rc;
+ +	}
+ +
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +	if (cap_unix(tcon->ses) &&
+ +	    (CIFS_UNIX_FCNTL_CAP & le64_to_cpu(tcon->fsUnixInfo.Capability)) &&
+ +	    ((cifs_sb_flags(cifs_sb) & CIFS_MOUNT_NOPOSIXBRL) == 0))
+ +		rc = cifs_push_posix_locks(cfile);
+ +	else
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +		rc = tcon->ses->server->ops->push_mand_locks(cfile);
+ +
+ +	cinode->can_cache_brlcks = false;
+ +	up_write(&cinode->lock_sem);
+ +	return rc;
+ +}
+ +
+ +static void
+ +cifs_read_flock(struct file_lock *flock, __u32 *type, int *lock, int *unlock,
+ +		bool *wait_flag, struct TCP_Server_Info *server)
+ +{
+ +	if (flock->fl_flags & FL_POSIX)
+ +		cifs_dbg(FYI, "Posix\n");
+ +	if (flock->fl_flags & FL_FLOCK)
+ +		cifs_dbg(FYI, "Flock\n");
+ +	if (flock->fl_flags & FL_SLEEP) {
+ +		cifs_dbg(FYI, "Blocking lock\n");
+ +		*wait_flag = true;
+ +	}
+ +	if (flock->fl_flags & FL_ACCESS)
+ +		cifs_dbg(FYI, "Process suspended by mandatory locking - not implemented yet\n");
+ +	if (flock->fl_flags & FL_LEASE)
+ +		cifs_dbg(FYI, "Lease on file - not implemented yet\n");
+ +	if (flock->fl_flags &
+ +	    (~(FL_POSIX | FL_FLOCK | FL_SLEEP |
+ +	       FL_ACCESS | FL_LEASE | FL_CLOSE | FL_OFDLCK)))
+ +		cifs_dbg(FYI, "Unknown lock flags 0x%x\n", flock->fl_flags);
+ +
+ +	*type = server->vals->large_lock_type;
+ +	if (flock->fl_type == F_WRLCK) {
+ +		cifs_dbg(FYI, "F_WRLCK\n");
+ +		*type |= server->vals->exclusive_lock_type;
+ +		*lock = 1;
+ +	} else if (flock->fl_type == F_UNLCK) {
+ +		cifs_dbg(FYI, "F_UNLCK\n");
+ +		*type |= server->vals->unlock_lock_type;
+ +		*unlock = 1;
+ +		/* Check if unlock includes more than one lock range */
+ +	} else if (flock->fl_type == F_RDLCK) {
+ +		cifs_dbg(FYI, "F_RDLCK\n");
+ +		*type |= server->vals->shared_lock_type;
+ +		*lock = 1;
+ +	} else if (flock->fl_type == F_EXLCK) {
+ +		cifs_dbg(FYI, "F_EXLCK\n");
+ +		*type |= server->vals->exclusive_lock_type;
+ +		*lock = 1;
+ +	} else if (flock->fl_type == F_SHLCK) {
+ +		cifs_dbg(FYI, "F_SHLCK\n");
+ +		*type |= server->vals->shared_lock_type;
+ +		*lock = 1;
+ +	} else
+ +		cifs_dbg(FYI, "Unknown type of lock\n");
+ +}
+ +
+ +static int
+ +cifs_getlk(struct file *file, struct file_lock *flock, __u32 type,
+ +	   bool wait_flag, bool posix_lck, unsigned int xid)
+ +{
+ +	int rc = 0;
+ +	__u64 length = cifs_flock_len(flock);
+ +	struct cifsFileInfo *cfile = (struct cifsFileInfo *)file->private_data;
+ +	struct cifs_tcon *tcon = tlink_tcon(cfile->tlink);
+ +	struct TCP_Server_Info *server = tcon->ses->server;
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +	__u16 netfid = cfile->fid.netfid;
+ +
+ +	if (posix_lck) {
+ +		int posix_lock_type;
+ +
+ +		rc = cifs_posix_lock_test(file, flock);
+ +		if (!rc)
+ +			return rc;
+ +
+ +		if (type & server->vals->shared_lock_type)
+ +			posix_lock_type = CIFS_RDLCK;
+ +		else
+ +			posix_lock_type = CIFS_WRLCK;
+ +		rc = CIFSSMBPosixLock(xid, tcon, netfid,
+ +				      hash_lockowner(flock->fl_owner),
+ +				      flock->fl_start, length, flock,
+ +				      posix_lock_type, wait_flag);
+ +		return rc;
+ +	}
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +
+ +	rc = cifs_lock_test(cfile, flock->fl_start, length, type, flock);
+ +	if (!rc)
+ +		return rc;
+ +
+ +	/* BB we could chain these into one lock request BB */
+ +	rc = server->ops->mand_lock(xid, cfile, flock->fl_start, length, type,
+ +				    1, 0, false);
+ +	if (rc == 0) {
+ +		rc = server->ops->mand_lock(xid, cfile, flock->fl_start, length,
+ +					    type, 0, 1, false);
+ +		flock->fl_type = F_UNLCK;
+ +		if (rc != 0)
+ +			cifs_dbg(VFS, "Error unlocking previously locked range %d during test of lock\n",
+ +				 rc);
+ +		return 0;
+ +	}
+ +
+ +	if (type & server->vals->shared_lock_type) {
+ +		flock->fl_type = F_WRLCK;
+ +		return 0;
+ +	}
+ +
+ +	type &= ~server->vals->exclusive_lock_type;
+ +
+ +	rc = server->ops->mand_lock(xid, cfile, flock->fl_start, length,
+ +				    type | server->vals->shared_lock_type,
+ +				    1, 0, false);
+ +	if (rc == 0) {
+ +		rc = server->ops->mand_lock(xid, cfile, flock->fl_start, length,
+ +			type | server->vals->shared_lock_type, 0, 1, false);
+ +		flock->fl_type = F_RDLCK;
+ +		if (rc != 0)
+ +			cifs_dbg(VFS, "Error unlocking previously locked range %d during test of lock\n",
+ +				 rc);
+ +	} else
+ +		flock->fl_type = F_WRLCK;
+ +
+ +	return 0;
+ +}
+  
+ -	if (file->f_mode & FMODE_READ)
+ -		list_add(&cfile->flist, &cinode->openFileList);
+ -	else
+ -		list_add_tail(&cfile->flist, &cinode->openFileList);
+ -	spin_unlock(&cinode->open_file_lock);
+ -	spin_unlock(&tcon->open_file_lock);
+ +void
+ +cifs_move_llist(struct list_head *source, struct list_head *dest)
+ +{
+ +	struct list_head *li, *tmp;
+ +	list_for_each_safe(li, tmp, source)
+ +		list_move(li, dest);
+ +}
+  
+ -	if (fid->purge_cache)
+ -		cifs_zap_mapping(inode);
+ +int
+ +cifs_get_hardlink_path(struct cifs_tcon *tcon, struct inode *inode,
+ +				struct file *file)
+ +{
+ +	struct cifsFileInfo *open_file = NULL;
+ +	struct cifsInodeInfo *cinode = CIFS_I(inode);
+ +	int rc = 0;
+  
+ -	file->private_data = cfile;
+ -	return cfile;
+ +	spin_lock(&tcon->open_file_lock);
+ +	spin_lock(&cinode->open_file_lock);
+ +
+ +	list_for_each_entry(open_file, &cinode->openFileList, flist) {
+ +		if (open_file->dentry != file_dentry(file)) {
+ +			rc = -EINVAL;
+ +			break;
+ +		}
+ +	}
+ +
+ +	spin_unlock(&cinode->open_file_lock);
+ +	spin_unlock(&tcon->open_file_lock);
+ +	return rc;
+  }
+  
+ -struct cifsFileInfo *
+ -cifsFileInfo_get(struct cifsFileInfo *cifs_file)
+ +void
+ +cifs_free_llist(struct list_head *llist)
+  {
+ -	spin_lock(&cifs_file->file_info_lock);
+ -	cifsFileInfo_get_locked(cifs_file);
+ -	spin_unlock(&cifs_file->file_info_lock);
+ -	return cifs_file;
+ +	struct cifsLockInfo *li, *tmp;
+ +	list_for_each_entry_safe(li, tmp, llist, llist) {
+ +		cifs_del_lock_waiters(li);
+ +		list_del(&li->llist);
+ +		kfree(li);
+ +	}
+  }
+  
+ -static void cifsFileInfo_put_final(struct cifsFileInfo *cifs_file)
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +int
+ +cifs_unlock_range(struct cifsFileInfo *cfile, struct file_lock *flock,
+ +		  unsigned int xid)
+  {
+ -	struct inode *inode = d_inode(cifs_file->dentry);
+ -	struct cifsInodeInfo *cifsi = CIFS_I(inode);
+ +	int rc = 0, stored_rc;
+ +	static const int types[] = {
+ +		LOCKING_ANDX_LARGE_FILES,
+ +		LOCKING_ANDX_SHARED_LOCK | LOCKING_ANDX_LARGE_FILES
+ +	};
+ +	unsigned int i;
+ +	unsigned int max_num, num, max_buf;
+ +	LOCKING_ANDX_RANGE *buf, *cur;
+ +	struct cifs_tcon *tcon = tlink_tcon(cfile->tlink);
+ +	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
+  	struct cifsLockInfo *li, *tmp;
+ +	__u64 length = cifs_flock_len(flock);
+ +	LIST_HEAD(tmp_llist);
+  
+  	/*
+ -	 * Delete any outstanding lock records. We'll lose them when the file
+ -	 * is closed anyway.
+ +	 * Accessing maxBuf is racy with cifs_reconnect - need to store value
+ +	 * and check it before using.
+  	 */
+ -	cifs_down_write(&cifsi->lock_sem);
+ -	list_for_each_entry_safe(li, tmp, &cifs_file->llist->locks, llist) {
+ -		list_del(&li->llist);
+ -		cifs_del_lock_waiters(li);
+ -		kfree(li);
+ +	max_buf = tcon->ses->server->maxBuf;
+ +	if (max_buf < (sizeof(struct smb_hdr) + sizeof(LOCKING_ANDX_RANGE)))
+ +		return -EINVAL;
+ +
+ +	BUILD_BUG_ON(sizeof(struct smb_hdr) + sizeof(LOCKING_ANDX_RANGE) >
+ +		     PAGE_SIZE);
+ +	max_buf = min_t(unsigned int, max_buf - sizeof(struct smb_hdr),
+ +			PAGE_SIZE);
+ +	max_num = (max_buf - sizeof(struct smb_hdr)) /
+ +						sizeof(LOCKING_ANDX_RANGE);
+ +	buf = kcalloc(max_num, sizeof(LOCKING_ANDX_RANGE), GFP_KERNEL);
+ +	if (!buf)
+ +		return -ENOMEM;
+ +
+ +	cifs_down_write(&cinode->lock_sem);
+ +	for (i = 0; i < 2; i++) {
+ +		cur = buf;
+ +		num = 0;
+ +		list_for_each_entry_safe(li, tmp, &cfile->llist->locks, llist) {
+ +			if (flock->fl_start > li->offset ||
+ +			    (flock->fl_start + length) <
+ +			    (li->offset + li->length))
+ +				continue;
+ +			if (current->tgid != li->pid)
+ +				continue;
+ +			if (types[i] != li->type)
+ +				continue;
+ +			if (cinode->can_cache_brlcks) {
+ +				/*
+ +				 * We can cache brlock requests - simply remove
+ +				 * a lock from the file's list.
+ +				 */
+ +				list_del(&li->llist);
+ +				cifs_del_lock_waiters(li);
+ +				kfree(li);
+ +				continue;
+ +			}
+ +			cur->Pid = cpu_to_le16(li->pid);
+ +			cur->LengthLow = cpu_to_le32((u32)li->length);
+ +			cur->LengthHigh = cpu_to_le32((u32)(li->length>>32));
+ +			cur->OffsetLow = cpu_to_le32((u32)li->offset);
+ +			cur->OffsetHigh = cpu_to_le32((u32)(li->offset>>32));
+ +			/*
+ +			 * We need to save a lock here to let us add it again to
+ +			 * the file's list if the unlock range request fails on
+ +			 * the server.
+ +			 */
+ +			list_move(&li->llist, &tmp_llist);
+ +			if (++num == max_num) {
+ +				stored_rc = cifs_lockv(xid, tcon,
+ +						       cfile->fid.netfid,
+ +						       li->type, num, 0, buf);
+ +				if (stored_rc) {
+ +					/*
+ +					 * We failed on the unlock range
+ +					 * request - add all locks from the tmp
+ +					 * list to the head of the file's list.
+ +					 */
+ +					cifs_move_llist(&tmp_llist,
+ +							&cfile->llist->locks);
+ +					rc = stored_rc;
+ +				} else
+ +					/*
+ +					 * The unlock range request succeed -
+ +					 * free the tmp list.
+ +					 */
+ +					cifs_free_llist(&tmp_llist);
+ +				cur = buf;
+ +				num = 0;
+ +			} else
+ +				cur++;
+ +		}
+ +		if (num) {
+ +			stored_rc = cifs_lockv(xid, tcon, cfile->fid.netfid,
+ +					       types[i], num, 0, buf);
+ +			if (stored_rc) {
+ +				cifs_move_llist(&tmp_llist,
+ +						&cfile->llist->locks);
+ +				rc = stored_rc;
+ +			} else
+ +				cifs_free_llist(&tmp_llist);
+ +		}
+  	}
+ -	list_del(&cifs_file->llist->llist);
+ -	kfree(cifs_file->llist);
+ -	up_write(&cifsi->lock_sem);
+  
+ -	cifs_put_tlink(cifs_file->tlink);
+ -	dput(cifs_file->dentry);
+ -	kfree(cifs_file->symlink_target);
+ -	kfree(cifs_file);
+ +	up_write(&cinode->lock_sem);
+ +	kfree(buf);
+ +	return rc;
+ +}
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +
+ +static int
+ +cifs_setlk(struct file *file, struct file_lock *flock, __u32 type,
+ +	   bool wait_flag, bool posix_lck, int lock, int unlock,
+ +	   unsigned int xid)
+ +{
+ +	int rc = 0;
+ +	__u64 length = cifs_flock_len(flock);
+ +	struct cifsFileInfo *cfile = (struct cifsFileInfo *)file->private_data;
+ +	struct cifs_tcon *tcon = tlink_tcon(cfile->tlink);
+ +	struct TCP_Server_Info *server = tcon->ses->server;
+ +	struct inode *inode = d_inode(cfile->dentry);
+ +
+ +#ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
+ +	if (posix_lck) {
+ +		int posix_lock_type;
+ +
+ +		rc = cifs_posix_lock_set(file, flock);
+ +		if (rc <= FILE_LOCK_DEFERRED)
+ +			return rc;
+ +
+ +		if (type & server->vals->shared_lock_type)
+ +			posix_lock_type = CIFS_RDLCK;
+ +		else
+ +			posix_lock_type = CIFS_WRLCK;
+ +
+ +		if (unlock == 1)
+ +			posix_lock_type = CIFS_UNLCK;
+ +
+ +		rc = CIFSSMBPosixLock(xid, tcon, cfile->fid.netfid,
+ +				      hash_lockowner(flock->fl_owner),
+ +				      flock->fl_start, length,
+ +				      NULL, posix_lock_type, wait_flag);
+ +		goto out;
+ +	}
+ +#endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ +	if (lock) {
+ +		struct cifsLockInfo *lock;
+ +
+ +		lock = cifs_lock_init(flock->fl_start, length, type,
+ +				      flock->fl_flags);
+ +		if (!lock)
+ +			return -ENOMEM;
+ +
+ +		rc = cifs_lock_add_if(cfile, lock, wait_flag, xid);
+ +		if (rc < 0) {
+ +			kfree(lock);
+ +			return rc;
+ +		}
+ +		if (!rc)
+ +			goto out;
+ +
+ +		/*
+ +		 * Windows 7 server can delay breaking lease from read to None
+ +		 * if we set a byte-range lock on a file - break it explicitly
+ +		 * before sending the lock to the server to be sure the next
+ +		 * read won't conflict with non-overlapted locks due to
+ +		 * pagereading.
+ +		 */
+ +		if (!CIFS_CACHE_WRITE(CIFS_I(inode)) &&
+ +					CIFS_CACHE_READ(CIFS_I(inode))) {
+ +			cifs_zap_mapping(inode);
+ +			cifs_dbg(FYI, "Set no oplock for inode=%p due to mand locks\n",
+ +				 inode);
+ +			cifs_reset_oplock(CIFS_I(inode));
+ +		}
+ +
+ +		rc = server->ops->mand_lock(xid, cfile, flock->fl_start, length,
+ +					    type, 1, 0, wait_flag);
+ +		if (rc) {
+ +			kfree(lock);
+ +			return rc;
+ +		}
+ +
+ +		cifs_lock_add(cfile, lock);
+ +	} else if (unlock)
+ +		rc = server->ops->mand_unlock_range(cfile, flock, xid);
+ +
+ +out:
+ +	if ((flock->fl_flags & FL_POSIX) || (flock->fl_flags & FL_FLOCK)) {
+ +		/*
+ +		 * If this is a request to remove all locks because we
+ +		 * are closing the file, it doesn't matter if the
+ +		 * unlocking failed as both cifs.ko and the SMB server
+ +		 * remove the lock on file close
+ +		 */
+ +		if (rc) {
+ +			cifs_dbg(VFS, "%s failed rc=%d\n", __func__, rc);
+ +			if (!(flock->fl_flags & FL_CLOSE))
+ +				return rc;
+ +		}
+ +		rc = locks_lock_file_wait(file, flock);
+ +	}
+ +	return rc;
+  }
+  
+ -static void cifsFileInfo_put_work(struct work_struct *work)
+ +int cifs_flock(struct file *file, int cmd, struct file_lock *fl)
+  {
+ -	struct cifsFileInfo *cifs_file = container_of(work,
+ -			struct cifsFileInfo, put);
+ +	int rc, xid;
+ +	int lock = 0, unlock = 0;
+ +	bool wait_flag = false;
+ +	bool posix_lck = false;
+ +	struct cifs_sb_info *cifs_sb;
+ +	struct cifs_tcon *tcon;
+ +	struct cifsFileInfo *cfile;
+ +	__u32 type;
+  
+ -	cifsFileInfo_put_final(cifs_file);
+ -}
+ +	xid = get_xid();
+  
+ -void serverclose_work(struct work_struct *work)
+ -{
+ -	struct cifsFileInfo *cifs_file = container_of(work,
+ -			struct cifsFileInfo, serverclose);
+ +	if (!(fl->fl_flags & FL_FLOCK)) {
+ +		rc = -ENOLCK;
+ +		free_xid(xid);
+ +		return rc;
+ +	}
+  
+ -	struct cifs_tcon *tcon = tlink_tcon(cifs_file->tlink);
+ +	cfile = (struct cifsFileInfo *)file->private_data;
+ +	tcon = tlink_tcon(cfile->tlink);
+  
+ -	struct TCP_Server_Info *server = tcon->ses->server;
+ -	int rc = 0;
+ -	int retries = 0;
+ -	int MAX_RETRIES = 4;
+ +	cifs_read_flock(fl, &type, &lock, &unlock, &wait_flag,
+ +			tcon->ses->server);
+ +	cifs_sb = CIFS_SB(file);
+  
+ -	do {
+ -		if (server->ops->close_getattr)
+ -			rc = server->ops->close_getattr(0, tcon, cifs_file);
+ -		else if (server->ops->close)
+ -			rc = server->ops->close(0, tcon, &cifs_file->fid);
+ +	if (cap_unix(tcon->ses) &&
+ +	    (CIFS_UNIX_FCNTL_CAP & le64_to_cpu(tcon->fsUnixInfo.Capability)) &&
+ +	    ((cifs_sb_flags(cifs_sb) & CIFS_MOUNT_NOPOSIXBRL) == 0))
+ +		posix_lck = true;
+  
+ -		if (rc == -EBUSY || rc == -EAGAIN) {
+ -			retries++;
+ -			msleep(250);
+ -		}
+ -	} while ((rc == -EBUSY || rc == -EAGAIN) && (retries < MAX_RETRIES)
+ -	);
+ +	if (!lock && !unlock) {
+ +		/*
+ +		 * if no lock or unlock then nothing to do since we do not
+ +		 * know what it is
+ +		 */
+ +		rc = -EOPNOTSUPP;
+ +		free_xid(xid);
+ +		return rc;
+ +	}
+  
+ -	if (retries == MAX_RETRIES)
+ -		pr_warn("Serverclose failed %d times, giving up\n", MAX_RETRIES);
+ +	rc = cifs_setlk(file, fl, type, wait_flag, posix_lck, lock, unlock,
+ +			xid);
+ +	free_xid(xid);
+ +	return rc;
+  
+ -	if (cifs_file->offload)
+ -		queue_work(fileinfo_put_wq, &cifs_file->put);
+ -	else
+ -		cifsFileInfo_put_final(cifs_file);
+ -}
+  
+ -/**
+ - * cifsFileInfo_put - release a reference of file priv data
+ - *
+ - * Always potentially wait for oplock handler. See _cifsFileInfo_put().
+ - *
+ - * @cifs_file:	cifs/smb3 specific info (eg refcounts) for an open file
+ - */
+ -void cifsFileInfo_put(struct cifsFileInfo *cifs_file)
+ -{
+ -	_cifsFileInfo_put(cifs_file, true, true);
+  }
+  
+ -/**
+ - * _cifsFileInfo_put - release a reference of file priv data
+ - *
+ - * This may involve closing the filehandle @cifs_file out on the
+ - * server. Must be called without holding tcon->open_file_lock,
+ - * cinode->open_file_lock and cifs_file->file_info_lock.
+ - *
+ - * If @wait_for_oplock_handler is true and we are releasing the last
+ - * reference, wait for any running oplock break handler of the file
+ - * and cancel any pending one.
+ - *
+ - * @cifs_file:	cifs/smb3 specific info (eg refcounts) for an open file
+ - * @wait_oplock_handler: must be false if called from oplock_break_handler
+ - * @offload:	not offloaded on close and oplock breaks
+ - *
+ - */
+ -void _cifsFileInfo_put(struct cifsFileInfo *cifs_file,
+ -		       bool wait_oplock_handler, bool offload)
+ +int cifs_lock(struct file *file, int cmd, struct file_lock *flock)
+  {
+ -	struct inode *inode = d_inode(cifs_file->dentry);
+ -	struct cifs_tcon *tcon = tlink_tcon(cifs_file->tlink);
+ -	struct TCP_Server_Info *server = tcon->ses->server;
+ -	struct cifsInodeInfo *cifsi = CIFS_I(inode);
+ -	struct super_block *sb = inode->i_sb;
+ -	struct cifs_sb_info *cifs_sb = CIFS_SB(sb);
+ -	struct cifs_fid fid = {};
+ -	struct cifs_pending_open open;
+ -	bool oplock_break_cancelled;
+ -	bool serverclose_offloaded = false;
+ -
+ -	spin_lock(&tcon->open_file_lock);
+ -	spin_lock(&cifsi->open_file_lock);
+ -	spin_lock(&cifs_file->file_info_lock);
+ +	struct cifs_sb_info *cifs_sb = CIFS_SB(file);
+ +	struct cifsFileInfo *cfile;
+ +	int lock = 0, unlock = 0;
+ +	bool wait_flag = false;
+ +	bool posix_lck = false;
+ +	struct cifs_tcon *tcon;
+ +	__u32 type;
+ +	int rc, xid;
+  
+ -	cifs_file->offload = offload;
+ -	if (--cifs_file->count > 0) {
+ -		spin_unlock(&cifs_file->file_info_lock);
+ -		spin_unlock(&cifsi->open_file_lock);
+ -		spin_unlock(&tcon->open_file_lock);
+ -		return;
+ -	}
+ -	spin_unlock(&cifs_file->file_info_lock);
+ +	rc = -EACCES;
+ +	xid = get_xid();
+  
+ -	if (server->ops->get_lease_key)
+ -		server->ops->get_lease_key(inode, &fid);
+ +	cifs_dbg(FYI, "%s: %pD2 cmd=0x%x type=0x%x flags=0x%x r=%lld:%lld\n", __func__, file, cmd,
+ +		 flock->fl_flags, flock->fl_type, (long long)flock->fl_start,
+ +		 (long long)flock->fl_end);
+  
+ -	/* store open in pending opens to make sure we don't miss lease break */
+ -	cifs_add_pending_open_locked(&fid, cifs_file->tlink, &open);
+ +	cfile = (struct cifsFileInfo *)file->private_data;
+ +	tcon = tlink_tcon(cfile->tlink);
+  
+ -	/* remove it from the lists */
+ -	list_del(&cifs_file->flist);
+ -	list_del(&cifs_file->tlist);
+ -	atomic_dec(&tcon->num_local_opens);
+ +	cifs_read_flock(flock, &type, &lock, &unlock, &wait_flag,
+ +			tcon->ses->server);
+ +	set_bit(CIFS_INO_CLOSE_ON_LOCK, &CIFS_I(d_inode(cfile->dentry))->flags);
+  
+ -	if (list_empty(&cifsi->openFileList)) {
+ -		cifs_dbg(FYI, "closing last open instance for inode %p\n",
+ -			 d_inode(cifs_file->dentry));
+ -		/*
+ -		 * In strict cache mode we need invalidate mapping on the last
+ -		 * close  because it may cause a error when we open this file
+ -		 * again and get at least level II oplock.
+ -		 */
+ -		if (cifs_sb_flags(cifs_sb) & CIFS_MOUNT_STRICT_IO)
+ -			set_bit(CIFS_INO_INVALID_MAPPING, &cifsi->flags);
+ -		cifs_set_oplock_level(cifsi, 0);
+ +	if (cap_unix(tcon->ses) &&
+ +	    (CIFS_UNIX_FCNTL_CAP & le64_to_cpu(tcon->fsUnixInfo.Capability)) &&
+ +	    ((cifs_sb_flags(cifs_sb) & CIFS_MOUNT_NOPOSIXBRL) == 0))
+ +		posix_lck = true;
+ +	/*
+ +	 * BB add code here to normalize offset and length to account for
+ +	 * negative length which we can not accept over the wire.
+ +	 */
+ +	if (IS_GETLK(cmd)) {
+ +		rc = cifs_getlk(file, flock, type, wait_flag, posix_lck, xid);
+ +		free_xid(xid);
+ +		return rc;
+  	}
+  
+ -	if (OPEN_FMODE(cifs_file->f_flags) & FMODE_WRITE) {
+ -		/* Stamp while open_file_lock is held; covers all close paths
+ -		 * including background I/O. Pairs with smp_load_acquire() in
+ -		 * is_size_safe_to_change().
+ +	if (!lock && !unlock) {
+ +		/*
+ +		 * if no lock or unlock then nothing to do since we do not
+ +		 * know what it is
+  		 */
+ -		smp_store_release(&cifsi->time_last_write, jiffies);
+ +		free_xid(xid);
+ +		return -EOPNOTSUPP;
+  	}
+  
+ -	spin_unlock(&cifsi->open_file_lock);
+ -	spin_unlock(&tcon->open_file_lock);
+ +	rc = cifs_setlk(file, flock, type, wait_flag, posix_lck, lock, unlock,
+ +			xid);
+ +	free_xid(xid);
+ +	return rc;
+ +}
+  
+ -	oplock_break_cancelled = wait_oplock_handler ?
+ -		cancel_work_sync(&cifs_file->oplock_break) : false;
+ +static void cifs_update_i_blocks_for_write(struct inode *inode, loff_t start,
+ +					     loff_t end)
+ +{
+ +	struct cifsInodeInfo *cinode = CIFS_I(inode);
+ +	u64 allocated_end = CIFS_INO_BYTES(inode->i_blocks);
+ +	u64 blocks;
+  
+ -	if (!tcon->need_reconnect && !cifs_file->invalidHandle) {
+ -		struct TCP_Server_Info *server = tcon->ses->server;
+ -		unsigned int xid;
+ -		int rc = 0;
+ +	if (cinode->cifsAttrs & FILE_ATTRIBUTE_SPARSE_FILE)
+ +		return;
+  
+ -		xid = get_xid();
+ -		if (server->ops->close_getattr)
+ -			rc = server->ops->close_getattr(xid, tcon, cifs_file);
+ -		else if (server->ops->close)
+ -			rc = server->ops->close(xid, tcon, &cifs_file->fid);
+ -		_free_xid(xid);
+ +	/*
+ +	 * Grow the local estimate only across the currently known allocated
+ +	 * prefix. A write beyond that may leave a hole.
+ +	 */
+ +	if ((u64)start > allocated_end)
+ +		return;
+  
+ -		if (rc == -EBUSY || rc == -EAGAIN) {
+ -			// Server close failed, hence offloading it as an async op
+ -			queue_work(serverclose_wq, &cifs_file->serverclose);
+ -			serverclose_offloaded = true;
+ -		}
+ -	}
+ +	blocks = CIFS_INO_BLOCKS(end);
+ +	if ((u64)inode->i_blocks < blocks)
+ +		inode->i_blocks = blocks;
+ +}
+  
+ -	if (oplock_break_cancelled)
+ -		cifs_done_oplock_break(cifsi);
+ +static void cifs_update_i_blocks_after_write(struct kiocb *iocb,
+ +						ssize_t written)
+ +{
+ +	struct inode *inode = file_inode(iocb->ki_filp);
+ +	loff_t end = iocb->ki_pos;
+  
+ -	cifs_del_pending_open(&open);
+ +	if (written <= 0)
+ +		return;
+  
+ -	// if serverclose has been offloaded to wq (on failure), it will
+ -	// handle offloading put as well. If serverclose not offloaded,
+ -	// we need to handle offloading put here.
+ -	if (!serverclose_offloaded) {
+ -		if (offload)
+ -			queue_work(fileinfo_put_wq, &cifs_file->put);
+ -		else
+ -			cifsFileInfo_put_final(cifs_file);
+ -	}
+ +	spin_lock(&inode->i_lock);
+ +	cifs_update_i_blocks_for_write(inode, end - written, end);
+ +	spin_unlock(&inode->i_lock);
+  }
+  
+ -int cifs_file_flush(const unsigned int xid, struct inode *inode,
+ -		    struct cifsFileInfo *cfile)
+ -{
+ -	struct cifs_sb_info *cifs_sb = CIFS_SB(inode);
+ -	struct cifs_tcon *tcon;
+ -	int rc;
+ -
+ -	if (cifs_sb_flags(cifs_sb) & CIFS_MOUNT_NOSSYNC)
+ -		return 0;
+ +/*
+ + * update the file size (if needed) after a write. Should be called with
+ + * the inode->i_lock held
+ + */
+ +void
+ +cifs_update_eof(struct cifsInodeInfo *cifsi, loff_t offset,
+ +		      unsigned int bytes_written)
+ +{
+ +	loff_t end_of_write = offset + bytes_written;
+  
+ -	if (cfile && (OPEN_FMODE(cfile->f_flags) & FMODE_WRITE)) {
+ -		tcon = tlink_tcon(cfile->tlink);
+ -		return tcon->ses->server->ops->flush(xid, tcon,
+ -						     &cfile->fid);
+ -	}
+ -	rc = cifs_get_writable_file(CIFS_I(inode), FIND_ANY, &cfile);
+ -	if (!rc) {
+ -		tcon = tlink_tcon(cfile->tlink);
+ -		rc = tcon->ses->server->ops->flush(xid, tcon, &cfile->fid);
+ -		cifsFileInfo_put(cfile);
+ -	} else if (rc == -EBADF) {
+ -		rc = 0;
+ -	}
+ -	return rc;
+ +	if (end_of_write > cifsi->netfs.remote_i_size)
+ +		netfs_resize_file(&cifsi->netfs, end_of_write);
+  }
+  
+ -static int cifs_do_truncate(const unsigned int xid, struct dentry *dentry)
+ +static ssize_t
+ +cifs_write(struct cifsFileInfo *open_file, __u32 pid, const char *write_data,
+ +	   size_t write_size, loff_t *offset)
+  {
+ -	struct cifsInodeInfo *cinode = CIFS_I(d_inode(dentry));
+ -	struct inode *inode = d_inode(dentry);
+ -	struct cifsFileInfo *cfile = NULL;
+ -	struct TCP_Server_Info *server;
+ +	int rc = 0;
+ +	unsigned int bytes_written = 0;
+ +	unsigned int total_written;
+  	struct cifs_tcon *tcon;
+ -	int rc;
+ +	struct TCP_Server_Info *server;
+ +	unsigned int xid;
+ +	struct dentry *dentry = open_file->dentry;
+ +	struct cifsInodeInfo *cifsi = CIFS_I(d_inode(dentry));
+ +	struct cifs_io_parms io_parms = {0};
+  
+ -	rc = inode_lock_killable(inode);
+ -	if (rc)
+ -		return -ERESTARTSYS;
+ +	cifs_dbg(FYI, "write %zd bytes to offset %lld of %pd\n",
+ +		 write_size, *offset, dentry);
+  
+ -	filemap_invalidate_lock(inode->i_mapping);
+ +	tcon = tlink_tcon(open_file->tlink);
+ +	server = tcon->ses->server;
+  
+ -	rc = filemap_write_and_wait(inode->i_mapping);
+ -	if (is_interrupt_error(rc)) {
+ -		rc = -ERESTARTSYS;
+ -		goto out;
+ -	}
+ -	mapping_set_error(inode->i_mapping, rc);
+ +	if (!server->ops->sync_write)
+ +		return -ENOSYS;
+  
+ -	netfs_wait_for_outstanding_io(inode);
+ +	xid = get_xid();
+  
+ -	cfile = find_writable_file(cinode, FIND_FSUID_ONLY);
+ -	rc = cifs_file_flush(xid, inode, cfile);
+ -	if (!rc) {
+ -		if (cfile) {
+ -			struct netfs_inode *ictx = netfs_inode(inode);
+ -			loff_t old_size = i_size_read(inode);
+ +	for (total_written = 0; write_size > total_written;
+ +	     total_written += bytes_written) {
+ +		rc = -EAGAIN;
+ +		while (rc == -EAGAIN) {
+ +			struct kvec iov[2];
+ +			unsigned int len;
+ +
+ +			if (open_file->invalidHandle) {
+ +				/* we could deadlock if we called
+ +				   filemap_fdatawait from here so tell
+ +				   reopen_file not to flush data to
+ +				   server now */
+ +				rc = cifs_reopen_file(open_file, false);
+ +				if (rc != 0)
+ +					break;
+ +			}
+  
+ -			tcon = tlink_tcon(cfile->tlink);
+ -			server = tcon->ses->server;
+ -			netfs_wb_begin(ictx, false);
+ -			rc = server->ops->set_file_size(xid, tcon,
+ -							cfile, 0, false);
+ -			if (!rc) {
+ -				netfs_resize_file(&cinode->netfs, 0, true);
+ -				cifs_setsize(inode, old_size, 0);
+ -				cifs_invalidate_cache(inode, 0);
+ +			len = min(server->ops->wp_retry_size(d_inode(dentry)),
+ +				  (unsigned int)write_size - total_written);
+ +			/* iov[0] is reserved for smb header */
+ +			iov[1].iov_base = (char *)write_data + total_written;
+ +			iov[1].iov_len = len;
+ +			io_parms.pid = pid;
+ +			io_parms.tcon = tcon;
+ +			io_parms.offset = *offset;
+ +			io_parms.length = len;
+ +			rc = server->ops->sync_write(xid, &open_file->fid,
+ +					&io_parms, &bytes_written, iov, 1);
+ +		}
+ +		if (rc || (bytes_written == 0)) {
+ +			if (total_written)
+ +				break;
+ +			else {
+ +				free_xid(xid);
+ +				return rc;
+  			}
+ -			netfs_wb_end(ictx);
+  		} else {
+ -			/*
+ -			 * No cached handle; evict stale pages so they can't
+ -			 * be served after the file is later extended; let
+ -			 * the server's O_TRUNC open response set the i_size
+ -			 */
+ -			truncate_inode_pages(inode->i_mapping, 0);
+ -			cifs_invalidate_cache(inode, 0);
+ +			spin_lock(&d_inode(dentry)->i_lock);
+ +			cifs_update_eof(cifsi, *offset, bytes_written);
+ +			spin_unlock(&d_inode(dentry)->i_lock);
+ +			*offset += bytes_written;
+  		}
+  	}
+  
+* Unmerged path fs/smb/client/file.c
