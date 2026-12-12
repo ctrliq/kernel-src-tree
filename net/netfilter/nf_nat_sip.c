@@ -288,10 +288,8 @@ next:
 		int doff = *dptr - (const char *)skb->data;
 		struct udphdr *uh;
 
-		if (doff <= 0) {
-			DEBUG_NET_WARN_ON_ONCE(1);
+		if (doff <= 0)
 			return NF_DROP;
-		}
 
 		/* ct_sip_info->forced_dport only expected with UDP */
 		if (nf_ct_protonum(ct) != IPPROTO_UDP)

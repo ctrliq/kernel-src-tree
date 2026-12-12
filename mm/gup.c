@@ -1810,7 +1810,12 @@ static long __get_user_pages_locked(struct task_struct *tsk,
 {
 	struct vm_area_struct *vma;
 	unsigned long vm_flags;
+	int ret, err = -EFAULT;
 	long i;
+
+	/* See the MMU variant: support the traditional behavior. */
+	if (pages && !(foll_flags & FOLL_PIN))
+		foll_flags |= FOLL_GET;
 
 	/* calculate required read or write permissions.
 	 * If FOLL_FORCE is set, we only require the "MAY" flags.
@@ -1832,8 +1837,14 @@ static long __get_user_pages_locked(struct task_struct *tsk,
 
 		if (pages) {
 			pages[i] = virt_to_page(start);
-			if (pages[i])
-				get_page(pages[i]);
+			if (!pages[i])
+				break;
+			ret = try_grab_folio(page_folio(pages[i]), 1, foll_flags);
+			if (unlikely(ret)) {
+				pages[i] = NULL;
+				err = ret;
+				break;
+			}
 		}
 		if (vmas)
 			vmas[i] = vma;
@@ -1843,7 +1854,7 @@ static long __get_user_pages_locked(struct task_struct *tsk,
 	return i;
 
 finish_or_fault:
-	return i ? : -EFAULT;
+	return i ? : err;
 }
 #endif /* !CONFIG_MMU */
 

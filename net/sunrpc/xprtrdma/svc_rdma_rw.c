@@ -815,7 +815,7 @@ static int svc_rdma_copy_inline_range(struct svc_rdma_read_info *info,
 	for (page_no = 0; page_no < numpages; page_no++) {
 		unsigned int page_len;
 
-		if (head->rc_curpage >= rqstp->rq_maxpages)
+		if (info->ri_pageno >= RPCSVC_MAXPAGES)
 			return -EINVAL;
 
 		page_len = min_t(unsigned int, remaining,

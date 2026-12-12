@@ -7605,22 +7605,23 @@ trace_options_core_write(struct file *filp, const char __user *ubuf, size_t cnt,
 static int trace_array_options_get(void *tr_index)
 {
 	struct trace_array *tr;
-	int ret;
-
-	ret = security_locked_down(LOCKDOWN_TRACEFS);
-	if (ret)
-		return ret;
+	int ret = -ENODEV;
 
 	if (tracing_disabled)
 		return -ENODEV;
 
-	guard(mutex)(&trace_types_lock);
+	mutex_lock(&trace_types_lock);
 	list_for_each_entry(tr, &ftrace_trace_arrays, list) {
 		if (tr_index >= (void *)&tr->trace_flags_index[0] &&
-		    tr_index < (void *)&tr->trace_flags_index[TRACE_FLAGS_MAX_SIZE])
-			return __trace_array_get(tr);
+		    tr_index < (void *)&tr->trace_flags_index[TRACE_FLAGS_MAX_SIZE]) {
+			tr->ref++;
+			ret = 0;
+			break;
+		}
 	}
-	return -ENODEV;
+	mutex_unlock(&trace_types_lock);
+
+	return ret;
 }
 
 static int trace_options_open(struct inode *inode, struct file *filp)

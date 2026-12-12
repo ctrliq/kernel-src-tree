@@ -4367,8 +4367,7 @@ SMB2_read(const unsigned int xid, struct cifs_io_parms *io_parms,
 	if (*nbytes && (size_t)data_offset + *nbytes > rsp_iov.iov_len) {
 		cifs_dbg(FYI, "bad data offset %u length %u for response of %zu\n",
 			 data_offset, *nbytes, rsp_iov.iov_len);
-		rc = smb_EIO2(smb_eio_trace_read_bad_offset,
-			      data_offset, *nbytes);
+		rc = -EIO;
 		*nbytes = 0;
 	}
 
