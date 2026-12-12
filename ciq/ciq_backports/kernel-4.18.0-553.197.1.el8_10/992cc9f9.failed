@@ -1,0 +1,158 @@
+net/packet: defer vmalloc TX_RING free until skbs finish
+
+jira KERNEL-2037
+cve CVE-2026-80841
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Kyle Zeng <kylebot@openai.com>
+commit 992cc9f94ca924089a506ba9b327caa9af797529
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/992cc9f9.failed
+
+AF_PACKET TX_RING skbs keep a raw pointer to their ring frame. The skb
+page references preserve page-backed ring blocks after pg_vec is freed,
+but they do not preserve a vmalloc mapping.
+
+tpacket_destruct_skb() currently drops the pending reference before
+writing the timestamp and TP_STATUS_AVAILABLE to the frame. Move the
+decrement after those stores. The smp_wmb() in __packet_set_status()
+orders the frame stores before the decrement.
+
+Also recheck pending TX frames under pg_vec_lock before non-closing
+ring replacement, so a racing send cannot add a pending skb between
+the initial check and the ring swap.
+
+Ring allocation can produce a mixture of page-backed and vmalloc-backed
+blocks. Allocate deferred-work storage during TX ring setup when the
+first vmalloc-backed block is encountered, and keep its pointer in the
+pg_vec allocation header. If allocation fails, return -ENOMEM from ring
+setup. On socket close, a non-NULL pointer identifies a vmalloc-backed
+vector without a scan. If TX skbs remain, defer the whole vector to
+system_long_wq.
+
+After pg_vec is detached, a late destructor can skip the pending
+decrement. Use socket write-memory accounting as the deferred lifetime
+gate instead: an skb remains charged through its final sock_wfree(),
+after all ring-frame accesses. The delayed work retains a socket
+reference and reschedules itself until no TX skbs remain.
+
+Move pending_refcnt release to packet_sock_destruct() so late skb
+destructors and deferred cleanup can safely use it after
+packet_release(). Page-backed teardown remains synchronous, and no lock
+is added to the TX completion hot path.
+
+Fixes: b013840810c2 ("packet: use percpu mmap tx frame pending refcount")
+	Cc: stable@vger.kernel.org
+Link: https://lore.kernel.org/netdev/20260721015824.45829-1-kylebot@openai.com/
+	Suggested-by: Eric Dumazet <edumazet@google.com>
+	Suggested-by: Willem de Bruijn <willemdebruijn.kernel@gmail.com>
+	Reviewed-by: Willem de Bruijn <willemb@google.com>
+	Signed-off-by: Kyle Zeng <kylebot@openai.com>
+Link: https://patch.msgid.link/20260816235646.76500-1-kylebot@openai.com
+	Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 992cc9f94ca924089a506ba9b327caa9af797529)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	net/packet/af_packet.c
+diff --cc net/packet/af_packet.c
+index f54cdee9b3a5,b22cda322136..000000000000
+--- a/net/packet/af_packet.c
++++ b/net/packet/af_packet.c
+@@@ -2450,7 -2540,9 +2453,12 @@@ static void tpacket_destruct_skb(struc
+  
+  		ts = __packet_set_timestamp(po, ph, skb);
+  		__packet_set_status(po, ph, TP_STATUS_AVAILABLE | ts);
+++<<<<<<< HEAD
+++=======
++ 
++ 		packet_dec_pending(&po->tx_ring);
++ 		complete(&po->skb_completion);
+++>>>>>>> 992cc9f94ca9 (net/packet: defer vmalloc TX_RING free until skbs finish)
+  	}
+  
+  	sock_wfree(skb);
+@@@ -3079,8 -3210,6 +3087,11 @@@ static int packet_release(struct socke
+  	/* Purge queues */
+  
+  	skb_queue_purge(&sk->sk_receive_queue);
+++<<<<<<< HEAD
+ +	packet_free_pending(po);
+ +	sk_refcnt_debug_release(sk);
+++=======
+++>>>>>>> 992cc9f94ca9 (net/packet: defer vmalloc TX_RING free until skbs finish)
+  
+  	sock_put(sk);
+  	return 0;
+@@@ -4241,9 -4476,12 +4307,18 @@@ static struct pgv *alloc_pg_vec(struct 
+  	struct pgv *pg_vec;
+  	int i;
+  
+++<<<<<<< HEAD
+ +	pg_vec = kcalloc(block_nr, sizeof(struct pgv), GFP_KERNEL | __GFP_NOWARN);
+ +	if (unlikely(!pg_vec))
+ +		goto out;
+++=======
++ 	vec = kzalloc_flex(*vec, pg_vec, block_nr, GFP_KERNEL | __GFP_NOWARN);
++ 	if (unlikely(!vec))
++ 		return NULL;
++ 	vec->order = order;
++ 	vec->len = block_nr;
++ 	pg_vec = vec->pg_vec;
+++>>>>>>> 992cc9f94ca9 (net/packet: defer vmalloc TX_RING free until skbs finish)
+  
+  	for (i = 0; i < block_nr; i++) {
+  		pg_vec[i].buffer = alloc_one_pg_vec_page(order);
+@@@ -4375,7 -4631,10 +4461,14 @@@ static int packet_set_ring(struct sock 
+  
+  	err = -EBUSY;
+  	mutex_lock(&po->pg_vec_lock);
+++<<<<<<< HEAD
+ +	if (closing || atomic_read(&po->mapped) == 0) {
+++=======
++ 	if (closing || atomic_long_read(&po->mapped) == 0) {
++ 		if (tx_ring && !closing && packet_read_pending(rb))
++ 			goto out_unlock;
++ 
+++>>>>>>> 992cc9f94ca9 (net/packet: defer vmalloc TX_RING free until skbs finish)
+  		err = 0;
+  		spin_lock_bh(&rb_queue->lock);
+  		swap(rb->pg_vec, pg_vec);
+@@@ -4388,13 -4651,12 +4481,14 @@@
+  		swap(rb->pg_vec_len, req->tp_block_nr);
+  
+  		rb->pg_vec_pages = req->tp_block_size/PAGE_SIZE;
+ +		po->prot_hook.func = (po->rx_ring.pg_vec) ?
+ +						tpacket_rcv : packet_rcv;
+  		skb_queue_purge(rb_queue);
+ -		if (atomic_long_read(&po->mapped))
+ -			pr_err("packet_mmap: vma is busy: %ld\n",
+ -			       atomic_long_read(&po->mapped));
+ +		if (atomic_read(&po->mapped))
+ +			pr_err("packet_mmap: vma is busy: %d\n",
+ +			       atomic_read(&po->mapped));
+  	}
++ out_unlock:
+  	mutex_unlock(&po->pg_vec_lock);
+  
+  	spin_lock(&po->bind_lock);
+@@@ -4414,8 -4676,13 +4508,18 @@@
+  	}
+  
+  out_free_pg_vec:
+++<<<<<<< HEAD
+ +	if (pg_vec)
+ +		free_pg_vec(pg_vec, order, req->tp_block_nr);
+++=======
++ 	if (pg_vec) {
++ 		bitmap_free(rx_owner_map);
++ 		if (tx_ring && closing)
++ 			packet_free_tx_ring(sk, pg_vec, order, req->tp_block_nr);
++ 		else
++ 			free_pg_vec(pg_vec, order, req->tp_block_nr);
++ 	}
+++>>>>>>> 992cc9f94ca9 (net/packet: defer vmalloc TX_RING free until skbs finish)
+  out:
+  	return err;
+  }
+* Unmerged path net/packet/af_packet.c
