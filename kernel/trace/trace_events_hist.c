@@ -891,6 +891,16 @@ static struct synth_event *find_synth_event(const char *name)
 	return NULL;
 }
 
+struct synth_event *find_synth_event_call(struct trace_event_call *call)
+{
+	struct synth_event *se;
+	const char *name;
+
+	name = trace_event_name(call);
+	se = find_synth_event(name);
+	return se && &se->call == call ? se : NULL;
+}
+
 static int register_synth_event(struct synth_event *event)
 {
 	struct trace_event_call *call = &event->call;
@@ -5497,7 +5507,6 @@ static void hist_unreg_all(struct trace_event_file *file)
 	struct event_trigger_data *test, *n;
 	struct hist_trigger_data *hist_data;
 	struct synth_event *se;
-	const char *se_name;
 
 	if (hist_file_check_refs(file))
 		return;
@@ -5509,8 +5518,7 @@ static void hist_unreg_all(struct trace_event_file *file)
 			trace_event_trigger_enable_disable(file, 0);
 
 			mutex_lock(&synth_event_mutex);
-			se_name = trace_event_name(file->event_call);
-			se = find_synth_event(se_name);
+			se = find_synth_event_call(file->event_call);
 			if (se)
 				se->ref--;
 			mutex_unlock(&synth_event_mutex);
@@ -5534,7 +5542,6 @@ static int event_hist_trigger_func(struct event_command *cmd_ops,
 	struct event_trigger_ops *trigger_ops;
 	struct hist_trigger_data *hist_data;
 	struct synth_event *se;
-	const char *se_name;
 	bool remove = false;
 	char *trigger, *p;
 	int ret = 0;
@@ -5631,8 +5638,7 @@ static int event_hist_trigger_func(struct event_command *cmd_ops,
 		cmd_ops->unreg(glob+1, trigger_ops, trigger_data, file);
 
 		mutex_lock(&synth_event_mutex);
-		se_name = trace_event_name(file->event_call);
-		se = find_synth_event(se_name);
+		se = find_synth_event_call(file->event_call);
 		if (se)
 			se->ref--;
 		mutex_unlock(&synth_event_mutex);
@@ -5673,8 +5679,7 @@ enable:
 		goto out_unreg;
 
 	mutex_lock(&synth_event_mutex);
-	se_name = trace_event_name(file->event_call);
-	se = find_synth_event(se_name);
+	se = find_synth_event_call(file->event_call);
 	if (se)
 		se->ref++;
 	mutex_unlock(&synth_event_mutex);

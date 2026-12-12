@@ -1,0 +1,95 @@
+xfs: recheck direct write alignment after write checks
+
+jira KERNEL-2037
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Chris Mason <mason@kernel.org>
+commit 3779fe1637ab7f8a8b57dfbee9ba584d6f01a893
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/3779fe16.failed
+
+A direct write to a reflinked file on XFS can expose stale disk contents
+if O_APPEND or RLIMIT_FSIZE leaves it sector aligned but not block
+aligned.
+
+A direct write cannot fill only a part of a shared block, so XFS does
+such a write through the page cache. xfs_file_dio_write() decides that
+from the range that the caller passed. But O_APPEND and RLIMIT_FSIZE
+change the range later, in xfs_file_write_checks():
+
+    block size 4096, i_size 4608, O_APPEND, block 1 is shared
+    checked:        0 to 4095, block aligned
+    written:        4608 to 8703
+    new COW block:  4096 to 8191
+    never written:  4096 to 4607
+
+The fix used here is to check the alignment again once the range is
+final, and to start over on the unaligned path if it no longer holds. A
+zoned file now falls back to buffered I/O ahead of that path.
+
+Fixes: 0613f16cd201 ("xfs: implement CoW for directio writes")
+Fixes: 3c68d44a2b49 ("xfs: allocate direct I/O COW blocks in iomap_begin")
+	Signed-off-by: Chris Mason <mason@kernel.org>
+	Reviewed-by: Christoph Hellwig <hch@lst.de>
+	Signed-off-by: Carlos Maiolino <cem@kernel.org>
+(cherry picked from commit 3779fe1637ab7f8a8b57dfbee9ba584d6f01a893)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/xfs/xfs_file.c
+diff --cc fs/xfs/xfs_file.c
+index 461f87b86d6d,f7e474161c22..000000000000
+--- a/fs/xfs/xfs_file.c
++++ b/fs/xfs/xfs_file.c
+@@@ -681,9 -954,44 +693,50 @@@ xfs_file_dio_write
+  	/* direct I/O must be aligned to device logical sector size */
+  	if ((iocb->ki_pos | count) & target->bt_logical_sectormask)
+  		return -EINVAL;
+++<<<<<<< HEAD
+ +	if ((iocb->ki_pos | count) & ip->i_mount->m_blockmask)
+ +		return xfs_file_dio_write_unaligned(ip, iocb, from);
+ +	return xfs_file_dio_write_aligned(ip, iocb, from);
+++=======
++ 
++ 	/*
++ 	 * An atomic write is at least one block long, and generic_write_checks()
++ 	 * refuses it unless its final position is a multiple of its length.  So
++ 	 * there is no unaligned case to handle for it.
++ 	 */
++ 	if (iocb->ki_flags & IOCB_ATOMIC) {
++ 		if (xfs_is_zoned_inode(ip))
++ 			return xfs_file_dio_write_zoned(ip, iocb, from);
++ 		return xfs_file_dio_write_atomic(ip, iocb, from);
++ 	}
++ 
++ 	/*
++ 	 * O_APPEND and the file size limits can still change the range, in
++ 	 * xfs_file_write_checks().  So a range that is block aligned here may
++ 	 * not stay so, and the write then comes back with -EAGAIN.  If we are
++ 	 * doing nonblocking user I/O, propagate the error.
++ 	 */
++ 	if (!((iocb->ki_pos | count) & ip->i_mount->m_blockmask)) {
++ 		if (xfs_is_zoned_inode(ip))
++ 			ret = xfs_file_dio_write_zoned(ip, iocb, from);
++ 		else
++ 			ret = xfs_file_dio_write_aligned(ip, iocb, from,
++ 					&xfs_direct_write_iomap_next,
++ 					&xfs_dio_write_ops, NULL);
++ 		if (ret != -EAGAIN || (iocb->ki_flags & IOCB_NOWAIT))
++ 			return ret;
++ 	}
++ 
++ 	/*
++ 	 * Zoned inodes always write out of place, which does not work for a
++ 	 * part of a block.  Fall back to buffered I/O.
++ 	 */
++ 	if (xfs_is_zoned_inode(ip)) {
++ 		trace_xfs_reflink_bounce_dio_write(iocb, from);
++ 		return -ENOTBLK;
++ 	}
++ 	return xfs_file_dio_write_unaligned(ip, iocb, from);
+++>>>>>>> 3779fe1637ab (xfs: recheck direct write alignment after write checks)
+  }
+  
+  static noinline ssize_t
+* Unmerged path fs/xfs/xfs_file.c

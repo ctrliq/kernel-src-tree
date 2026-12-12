@@ -1,0 +1,161 @@
+xfs: mark the inode preallocated for pNFS write layouts past EOF
+
+jira KERNEL-2037
+cve CVE-2026-99677
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Daejun Park <daejun7.park@samsung.com>
+commit 8b8e265991556d99b6d721697f148975a7c68767
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/8b8e2659.failed
+
+xfs_fs_map_blocks() marks the inode XFS_DIFLAG_PREALLOC only when it
+allocates blocks for a write layout. A write layout past EOF can also
+hand out allocated blocks, such as speculative preallocation. blockgc
+then frees them under the layout, and another file may get them.
+
+Mark the inode whenever a write mapping ends past EOF.
+
+Fixes: 527851124d10 ("xfs: implement pNFS export operations")
+	Cc: stable@vger.kernel.org
+	Reported-by: Chuck Lever <cel@kernel.org>
+Link: https://lore.kernel.org/r/4de5356f-bc4d-4f1a-9c81-fce09b1b46fd@slotpi15m67
+	Signed-off-by: Daejun Park <daejun7.park@samsung.com>
+	Reviewed-by: Christoph Hellwig <hch@lst.de>
+	Reviewed-by: Pankaj Raghav <p.raghav@samsung.com>
+	Signed-off-by: Carlos Maiolino <cem@kernel.org>
+(cherry picked from commit 8b8e265991556d99b6d721697f148975a7c68767)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/xfs/xfs_pnfs.c
+diff --cc fs/xfs/xfs_pnfs.c
+index 32269dd6bae0,a9f0b472f307..000000000000
+--- a/fs/xfs/xfs_pnfs.c
++++ b/fs/xfs/xfs_pnfs.c
+@@@ -71,9 -80,51 +71,54 @@@ xfs_fs_get_uuid
+  }
+  
+  /*
+++<<<<<<< HEAD
+++=======
++  * We cannot use file based VFS helpers such as file_modified() to update
++  * inode state as we modify the data/metadata in the inode here. Hence we have
++  * to open code the timestamp updates and SUID/SGID stripping. We also need
++  * to set the inode prealloc flag to ensure that the extents we allocate are not
++  * removed if the inode is reclaimed from memory before xfs_fs_block_commit()
++  * is from the client to indicate that data has been written and the file size
++  * can be extended.
++  */
++ static int
++ xfs_fs_map_update_inode(
++ 	struct xfs_inode	*ip)
++ {
++ 	struct xfs_trans	*tp;
++ 	int			error;
++ 
++ 	error = xfs_trans_alloc(ip->i_mount, &M_RES(ip->i_mount)->tr_writeid,
++ 			0, 0, 0, &tp);
++ 	if (error)
++ 		return error;
++ 
++ 	xfs_ilock(ip, XFS_ILOCK_EXCL);
++ 	xfs_trans_ijoin(tp, ip, XFS_ILOCK_EXCL);
++ 
++ 	VFS_I(ip)->i_mode &= ~S_ISUID;
++ 	if (VFS_I(ip)->i_mode & S_IXGRP)
++ 		VFS_I(ip)->i_mode &= ~S_ISGID;
++ 	xfs_trans_ichgtime(tp, ip, XFS_ICHGTIME_MOD | XFS_ICHGTIME_CHG);
++ 	ip->i_diflags |= XFS_DIFLAG_PREALLOC;
++ 
++ 	xfs_trans_log_inode(tp, ip, XFS_ILOG_CORE);
++ 	error = xfs_trans_commit(tp);
++ 	if (error)
++ 		return error;
++ 
++ 	/*
++ 	 * Force the log so that the blocks handed out to the client are
++ 	 * guaranteed to be present even after a server crash.
++ 	 */
++ 	return xfs_log_force_inode(ip);
++ }
++ 
++ /*
+++>>>>>>> 8b8e26599155 (xfs: mark the inode preallocated for pNFS write layouts past EOF)
+   * Get a layout for the pNFS client.
+   */
+ -static int
+ +int
+  xfs_fs_map_blocks(
+  	struct inode		*inode,
+  	loff_t			offset,
+@@@ -92,19 -142,11 +137,20 @@@
+  	uint			lock_flags;
+  	int			error = 0;
+  	u64			seq;
++ 	bool			update_inode = false;
+  
+ -	if (xfs_is_shutdown(mp))
+ +	if (XFS_FORCED_SHUTDOWN(mp))
+  		return -EIO;
+  
+ +	/*
+ +	 * Lock out any other I/O before we flush and invalidate the pagecache,
+ +	 * and then hand out a layout to the remote system.  This is very
+ +	 * similar to direct I/O, except that the synchronization is much more
+ +	 * complicated.  See the comment near xfs_break_leased_layouts
+ +	 * for a detailed explanation.
+ +	 */
+ +	xfs_ilock(ip, XFS_IOLOCK_EXCL);
+ +
+  	/*
+  	 * We can't export inodes residing on the realtime device.  The realtime
+  	 * device doesn't have a UUID to identify it, so the client has no way
+@@@ -159,23 -227,30 +205,45 @@@
+  		xfs_iunlock(ip, lock_flags);
+  
+  		error = xfs_iomap_write_direct(ip, offset_fsb,
+ -				end_fsb - offset_fsb, 0, &imap, &seq);
+ +				end_fsb - offset_fsb, &imap, &seq);
+  		if (error)
+  			goto out_unlock;
+++<<<<<<< HEAD
+ +
+ +		/*
+ +		 * Ensure the next transaction is committed synchronously so
+ +		 * that the blocks allocated and handed out to the client are
+ +		 * guaranteed to be present even after a server crash.
+ +		 */
+ +		error = xfs_update_prealloc_flags(ip, XFS_PREALLOC_SET);
+ +		if (!error)
+ +			error = xfs_log_force_inode(ip);
+ +		if (error)
+ +			goto out_unlock;
+ +
+++=======
++ 		update_inode = true;
+++>>>>>>> 8b8e26599155 (xfs: mark the inode preallocated for pNFS write layouts past EOF)
+  	} else {
+  		xfs_iunlock(ip, lock_flags);
++ 
++ 		/*
++ 		 * Blocks past EOF that were allocated for buffered writes, such
++ 		 * as speculative preallocation, can be freed by
++ 		 * xfs_free_eofblocks() without breaking the layout unless the
++ 		 * inode is marked as preallocated. Mark it before handing them
++ 		 * out for writing, as for blocks allocated above.
++ 		 */
++ 		if (write && !(ip->i_diflags & XFS_DIFLAG_PREALLOC) &&
++ 		    imap.br_startoff + imap.br_blockcount >
++ 		    XFS_B_TO_FSB(mp, XFS_ISIZE(ip)))
++ 			update_inode = true;
++ 	}
++ 
++ 	if (update_inode) {
++ 		error = xfs_fs_map_update_inode(ip);
++ 		if (error)
++ 			goto out_unlock;
+  	}
+  	xfs_iunlock(ip, XFS_IOLOCK_EXCL);
+  
+* Unmerged path fs/xfs/xfs_pnfs.c

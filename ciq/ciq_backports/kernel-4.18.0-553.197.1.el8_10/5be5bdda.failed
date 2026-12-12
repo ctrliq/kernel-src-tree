@@ -1,0 +1,90 @@
+smb: client: reject out-of-bounds DataOffset in CIFSSMBRead()
+
+jira KERNEL-2037
+cve CVE-2026-97563
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Diego Oliva <diego@bynar.io>
+commit 5be5bdda5863eacc964b609ba927764f253431b3
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/5be5bdda.failed
+
+The SMB1 synchronous read helper CIFSSMBRead() validates the server's
+DataLength against CIFSMaxBufSize and the caller's count, but never
+validates DataOffset. The copy source is formed as
+
+	&pSMBr->hdr.Protocol + le16_to_cpu(pSMBr->DataOffset)
+
+and memcpy()'d for DataLength bytes with no check that the
+[DataOffset, DataOffset + DataLength) range lies within the response
+actually received from the server.
+
+A malicious or compromised SMB1 server can return a response carrying
+an in-range DataLength and a large DataOffset, driving the source
+pointer past the end of the response buffer. The memcpy() then copies
+adjacent kernel heap into the caller's read buffer (information
+disclosure), or reads unmapped memory and oopses (denial of service).
+SMB1 is not negotiated by default; reaching this code requires an
+explicit vers=1.0 mount.
+
+Both DataOffset and the received response length recorded in
+rsp_iov.iov_len are relative to the start of the SMB header, so reject
+the response unless DataOffset + DataLength fits within that length,
+using overflow-safe arithmetic, before forming the source pointer.
+The response length has been validated by the previous patch, so the
+DataOffset and DataLength fields can be read safely here.
+
+While here, make data_length unsigned. It holds a length derived from
+unsigned on-the-wire fields and is only ever compared against unsigned
+quantities; print it with %u accordingly, and add __func__ to the
+cifs_dbg() calls in this function.
+
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+	Cc: stable@vger.kernel.org # 6.19.x
+Assisted-by: Bynario AI
+	Signed-off-by: Diego Oliva <diego@bynar.io>
+	Reviewed-by: David Howells <dhowells@redhat.com>
+	Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+(cherry picked from commit 5be5bdda5863eacc964b609ba927764f253431b3)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/cifs/cifssmb.c
+#	fs/smb/client/trace.h
+diff --cc fs/cifs/cifssmb.c
+index eba3c57777fd,f9aff0712794..000000000000
+--- a/fs/cifs/cifssmb.c
++++ b/fs/cifs/cifssmb.c
+@@@ -1832,13 -1737,21 +1833,27 @@@ CIFSSMBRead(const unsigned int xid, str
+  		/*check that DataLength would not go beyond end of SMB */
+  		if ((data_length > CIFSMaxBufSize)
+  				|| (data_length > count)) {
+++<<<<<<< HEAD:fs/cifs/cifssmb.c
+ +			cifs_dbg(FYI, "bad length %d for count %d\n",
+ +				 data_length, count);
+ +			rc = -EIO;
+++=======
++ 			cifs_dbg(FYI, "%s: bad length %u for count %u\n",
++ 				 __func__, data_length, count);
++ 			rc = smb_EIO2(smb_eio_trace_read_overlarge,
++ 				      data_length, count);
+++>>>>>>> 5be5bdda5863 (smb: client: reject out-of-bounds DataOffset in CIFSSMBRead()):fs/smb/client/cifssmb.c
++ 			*nbytes = 0;
++ 		} else if (data_offset < sizeof(*pSMBr) ||
++ 			   (size_t)data_offset + data_length > rsp_iov.iov_len) {
++ 			/* check that the data lies within the received response */
++ 			cifs_dbg(FYI, "%s: bad data offset %u length %u for response of %zu\n",
++ 				 __func__, data_offset, data_length, rsp_iov.iov_len);
++ 			rc = smb_EIO2(smb_eio_trace_read_bad_offset,
++ 				      data_offset, data_length);
+  			*nbytes = 0;
+  		} else {
+- 			pReadData = (char *) (&pSMBr->hdr.Protocol) +
+- 					le16_to_cpu(pSMBr->DataOffset);
++ 			pReadData = (char *) (&pSMBr->hdr.Protocol) + data_offset;
+  /*			if (rc = copy_to_user(buf, pReadData, data_length)) {
+  				cifs_dbg(VFS, "Faulting on read rc = %d\n",rc);
+  				rc = -EFAULT;
+* Unmerged path fs/smb/client/trace.h
+* Unmerged path fs/cifs/cifssmb.c
+* Unmerged path fs/smb/client/trace.h

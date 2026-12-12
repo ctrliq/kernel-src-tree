@@ -1,0 +1,385 @@
+RDMA/irdma: Add refcounting to user ring MRs
+
+jira KERNEL-2037
+cve CVE-2026-93154
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Jacob Moroni <jmoroni@google.com>
+commit f67d8a08f60c9217df6d40da56422d2049f5e334
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/f67d8a08.failed
+
+Prevent userspace from deregistering the MRs that back QP/CQ/SRQ rings
+by bumping the MR's refcount upon association.
+
+Fixes: b48c24c2d710 ("RDMA/irdma: Implement device supported verb APIs")
+	Signed-off-by: Jacob Moroni <jmoroni@google.com>
+Link: https://patch.msgid.link/20260618201458.875740-5-jmoroni@google.com
+	Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit f67d8a08f60c9217df6d40da56422d2049f5e334)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/infiniband/hw/irdma/verbs.c
+diff --cc drivers/infiniband/hw/irdma/verbs.c
+index 5290cb1b7dec,5c907ffce99b..000000000000
+--- a/drivers/infiniband/hw/irdma/verbs.c
++++ b/drivers/infiniband/hw/irdma/verbs.c
+@@@ -1696,6 -1872,29 +1699,32 @@@ exit
+  }
+  
+  /**
+++<<<<<<< HEAD
+++=======
++  * irdma_srq_free_rsrc - free up resources for srq
++  * @rf: RDMA PCI function
++  * @iwsrq: srq ptr
++  */
++ static void irdma_srq_free_rsrc(struct irdma_pci_f *rf, struct irdma_srq *iwsrq)
++ {
++ 	struct irdma_sc_srq *srq = &iwsrq->sc_srq;
++ 
++ 	if (!iwsrq->user_mode) {
++ 		dma_free_coherent(rf->sc_dev.hw->device, iwsrq->kmem.size,
++ 				  iwsrq->kmem.va, iwsrq->kmem.pa);
++ 		iwsrq->kmem.va = NULL;
++ 	} else {
++ 		/* Not called in any failure path, so iwpbl is valid. */
++ 		struct irdma_mr *iwmr = iwsrq->iwpbl->iwmr;
++ 
++ 		refcount_dec(&iwmr->user_ring_refs);
++ 	}
++ 
++ 	irdma_free_rsrc(rf, rf->allocated_srqs, srq->srq_uk.srq_id);
++ }
++ 
++ /**
+++>>>>>>> f67d8a08f60c (RDMA/irdma: Add refcounting to user ring MRs)
+   * irdma_cq_free_rsrc - free up resources for cq
+   * @rf: RDMA PCI function
+   * @iwcq: cq ptr
+@@@ -1943,10 -2195,301 +2000,304 @@@ error
+  	return ret;
+  }
+  
+++<<<<<<< HEAD
+++=======
++ /**
++  * irdma_srq_event - event notification for srq limit
++  * @srq: shared srq struct
++  */
++ void irdma_srq_event(struct irdma_sc_srq *srq)
++ {
++ 	struct irdma_srq *iwsrq = container_of(srq, struct irdma_srq, sc_srq);
++ 	struct ib_srq *ibsrq = &iwsrq->ibsrq;
++ 	struct ib_event event;
++ 
++ 	srq->srq_limit = 0;
++ 
++ 	if (!ibsrq->event_handler)
++ 		return;
++ 
++ 	event.device = ibsrq->device;
++ 	event.element.port_num = 1;
++ 	event.element.srq = ibsrq;
++ 	event.event = IB_EVENT_SRQ_LIMIT_REACHED;
++ 	ibsrq->event_handler(&event, ibsrq->srq_context);
++ }
++ 
++ /**
++  * irdma_modify_srq - modify srq request
++  * @ibsrq: srq's pointer for modify
++  * @attr: access attributes
++  * @attr_mask: state mask
++  * @udata: user data
++  */
++ static int irdma_modify_srq(struct ib_srq *ibsrq, struct ib_srq_attr *attr,
++ 			    enum ib_srq_attr_mask attr_mask,
++ 			    struct ib_udata *udata)
++ {
++ 	struct irdma_device *iwdev = to_iwdev(ibsrq->device);
++ 	struct irdma_srq *iwsrq = to_iwsrq(ibsrq);
++ 	struct irdma_cqp_request *cqp_request;
++ 	struct irdma_pci_f *rf = iwdev->rf;
++ 	struct irdma_modify_srq_info *info;
++ 	struct cqp_cmds_info *cqp_info;
++ 	int status;
++ 
++ 	if (attr_mask & IB_SRQ_MAX_WR)
++ 		return -EINVAL;
++ 
++ 	if (!(attr_mask & IB_SRQ_LIMIT))
++ 		return 0;
++ 
++ 	if (attr->srq_limit > iwsrq->sc_srq.srq_uk.srq_size)
++ 		return -EINVAL;
++ 
++ 	/* Execute this cqp op synchronously, so we can update srq_limit
++ 	 * upon successful completion.
++ 	 */
++ 	cqp_request = irdma_alloc_and_get_cqp_request(&rf->cqp, true);
++ 	if (!cqp_request)
++ 		return -ENOMEM;
++ 
++ 	cqp_info = &cqp_request->info;
++ 	info = &cqp_info->in.u.srq_modify.info;
++ 	info->srq_limit = attr->srq_limit;
++ 	if (info->srq_limit > 0xFFF)
++ 		info->srq_limit = 0xFFF;
++ 	info->arm_limit_event = 1;
++ 
++ 	cqp_info->cqp_cmd = IRDMA_OP_SRQ_MODIFY;
++ 	cqp_info->post_sq = 1;
++ 	cqp_info->in.u.srq_modify.srq = &iwsrq->sc_srq;
++ 	cqp_info->in.u.srq_modify.scratch = (uintptr_t)cqp_request;
++ 	status = irdma_handle_cqp_op(rf, cqp_request);
++ 	irdma_put_cqp_request(&rf->cqp, cqp_request);
++ 	if (status)
++ 		return status;
++ 
++ 	iwsrq->sc_srq.srq_limit = info->srq_limit;
++ 
++ 	return 0;
++ }
++ 
++ static int irdma_setup_umode_srq(struct irdma_device *iwdev,
++ 				 struct irdma_srq *iwsrq,
++ 				 struct irdma_srq_init_info *info,
++ 				 struct ib_udata *udata)
++ {
++ #define IRDMA_CREATE_SRQ_MIN_REQ_LEN \
++ 	offsetofend(struct irdma_create_srq_req, user_shadow_area)
++ 	struct irdma_create_srq_req req = {};
++ 	struct irdma_ucontext *ucontext;
++ 	struct irdma_srq_mr *srqmr;
++ 	struct irdma_pbl *iwpbl;
++ 	unsigned long flags;
++ 
++ 	iwsrq->user_mode = true;
++ 	ucontext = rdma_udata_to_drv_context(udata, struct irdma_ucontext,
++ 					     ibucontext);
++ 
++ 	if (udata->inlen < IRDMA_CREATE_SRQ_MIN_REQ_LEN)
++ 		return -EINVAL;
++ 
++ 	if (ib_copy_from_udata(&req, udata,
++ 			       min(sizeof(req), udata->inlen)))
++ 		return -EFAULT;
++ 
++ 	spin_lock_irqsave(&ucontext->srq_reg_mem_list_lock, flags);
++ 	iwpbl = irdma_get_pbl((unsigned long)req.user_srq_buf,
++ 			      &ucontext->srq_reg_mem_list);
++ 	spin_unlock_irqrestore(&ucontext->srq_reg_mem_list_lock, flags);
++ 	if (!iwpbl)
++ 		return -EPROTO;
++ 
++ 	iwsrq->iwpbl = iwpbl;
++ 	srqmr = &iwpbl->srq_mr;
++ 
++ 	if (iwpbl->pbl_allocated) {
++ 		info->virtual_map = true;
++ 		info->pbl_chunk_size = 1;
++ 		info->first_pm_pbl_idx = srqmr->srq_pbl.idx;
++ 		info->leaf_pbl_size = 1;
++ 	} else {
++ 		info->srq_pa = srqmr->srq_pbl.addr;
++ 	}
++ 	info->shadow_area_pa = srqmr->shadow;
++ 
++ 	return 0;
++ }
++ 
++ static int irdma_setup_kmode_srq(struct irdma_device *iwdev,
++ 				 struct irdma_srq *iwsrq,
++ 				 struct irdma_srq_init_info *info, u32 depth,
++ 				 u8 shift)
++ {
++ 	struct irdma_srq_uk_init_info *ukinfo = &info->srq_uk_init_info;
++ 	struct irdma_dma_mem *mem = &iwsrq->kmem;
++ 	u32 size, ring_size;
++ 
++ 	ring_size = depth * IRDMA_QP_WQE_MIN_SIZE;
++ 	size = ring_size + (IRDMA_SHADOW_AREA_SIZE << 3);
++ 
++ 	mem->size = ALIGN(size, 256);
++ 	mem->va = dma_alloc_coherent(iwdev->rf->hw.device, mem->size,
++ 				     &mem->pa, GFP_KERNEL);
++ 	if (!mem->va)
++ 		return -ENOMEM;
++ 
++ 	ukinfo->srq = mem->va;
++ 	ukinfo->srq_size = depth >> shift;
++ 	ukinfo->shadow_area = mem->va + ring_size;
++ 
++ 	info->srq_pa = mem->pa;
++ 	info->shadow_area_pa = info->srq_pa + ring_size;
++ 
++ 	return 0;
++ }
++ 
++ /**
++  * irdma_create_srq - create srq
++  * @ibsrq: ib's srq pointer
++  * @initattrs: attributes for srq
++  * @udata: user data for create srq
++  */
++ static int irdma_create_srq(struct ib_srq *ibsrq,
++ 			    struct ib_srq_init_attr *initattrs,
++ 			    struct ib_udata *udata)
++ {
++ 	struct irdma_device *iwdev = to_iwdev(ibsrq->device);
++ 	struct ib_srq_attr *attr = &initattrs->attr;
++ 	struct irdma_pd *iwpd = to_iwpd(ibsrq->pd);
++ 	struct irdma_srq *iwsrq = to_iwsrq(ibsrq);
++ 	struct irdma_srq_uk_init_info *ukinfo;
++ 	struct irdma_cqp_request *cqp_request;
++ 	struct irdma_srq_init_info info = {};
++ 	struct irdma_pci_f *rf = iwdev->rf;
++ 	struct irdma_uk_attrs *uk_attrs;
++ 	struct cqp_cmds_info *cqp_info;
++ 	int err_code = 0;
++ 	u32 depth;
++ 	u8 shift;
++ 
++ 	uk_attrs = &rf->sc_dev.hw_attrs.uk_attrs;
++ 	ukinfo = &info.srq_uk_init_info;
++ 
++ 	if (initattrs->srq_type != IB_SRQT_BASIC)
++ 		return -EOPNOTSUPP;
++ 
++ 	if (!(uk_attrs->feature_flags & IRDMA_FEATURE_SRQ) ||
++ 	    attr->max_sge > uk_attrs->max_hw_wq_frags)
++ 		return -EINVAL;
++ 
++ 	refcount_set(&iwsrq->refcnt, 1);
++ 	spin_lock_init(&iwsrq->lock);
++ 	err_code = irdma_alloc_rsrc(rf, rf->allocated_srqs, rf->max_srq,
++ 				    &iwsrq->srq_num, &rf->next_srq);
++ 	if (err_code)
++ 		return err_code;
++ 
++ 	ukinfo->max_srq_frag_cnt = attr->max_sge;
++ 	ukinfo->uk_attrs = uk_attrs;
++ 	ukinfo->srq_id = iwsrq->srq_num;
++ 
++ 	irdma_get_wqe_shift(ukinfo->uk_attrs, ukinfo->max_srq_frag_cnt, 0,
++ 			    &shift);
++ 
++ 	err_code = irdma_get_srqdepth(ukinfo->uk_attrs, attr->max_wr,
++ 				      shift, &depth);
++ 	if (err_code)
++ 		return err_code;
++ 
++ 	/* Actual SRQ size in WRs for ring and HW */
++ 	ukinfo->srq_size = depth >> shift;
++ 
++ 	/* Max postable WRs to SRQ */
++ 	iwsrq->max_wr = (depth - IRDMA_RQ_RSVD) >> shift;
++ 	attr->max_wr = iwsrq->max_wr;
++ 
++ 	if (udata)
++ 		err_code = irdma_setup_umode_srq(iwdev, iwsrq, &info, udata);
++ 	else
++ 		err_code = irdma_setup_kmode_srq(iwdev, iwsrq, &info, depth,
++ 						 shift);
++ 
++ 	if (err_code)
++ 		goto free_rsrc;
++ 
++ 	info.vsi = &iwdev->vsi;
++ 	info.pd = &iwpd->sc_pd;
++ 
++ 	iwsrq->sc_srq.srq_uk.lock = &iwsrq->lock;
++ 	err_code = irdma_sc_srq_init(&iwsrq->sc_srq, &info);
++ 	if (err_code)
++ 		goto free_dmem;
++ 
++ 	cqp_request = irdma_alloc_and_get_cqp_request(&rf->cqp, true);
++ 	if (!cqp_request) {
++ 		err_code = -ENOMEM;
++ 		goto free_dmem;
++ 	}
++ 
++ 	cqp_info = &cqp_request->info;
++ 	cqp_info->cqp_cmd = IRDMA_OP_SRQ_CREATE;
++ 	cqp_info->post_sq = 1;
++ 	cqp_info->in.u.srq_create.srq = &iwsrq->sc_srq;
++ 	cqp_info->in.u.srq_create.scratch = (uintptr_t)cqp_request;
++ 	err_code = irdma_handle_cqp_op(rf, cqp_request);
++ 	irdma_put_cqp_request(&rf->cqp, cqp_request);
++ 	if (err_code)
++ 		goto free_dmem;
++ 
++ 	if (udata) {
++ 		struct irdma_create_srq_resp resp = {};
++ 
++ 		resp.srq_id = iwsrq->srq_num;
++ 		resp.srq_size = ukinfo->srq_size;
++ 		err_code = ib_respond_udata(udata, resp);
++ 		if (err_code)
++ 			goto srq_destroy;
++ 	}
++ 
++ 	return 0;
++ 
++ srq_destroy:
++ 	irdma_srq_wq_destroy(rf, &iwsrq->sc_srq);
++ 
++ free_dmem:
++ 	if (!iwsrq->user_mode)
++ 		dma_free_coherent(rf->hw.device, iwsrq->kmem.size,
++ 				  iwsrq->kmem.va, iwsrq->kmem.pa);
++ free_rsrc:
++ 	if (iwsrq->user_mode && iwsrq->iwpbl) {
++ 		struct irdma_mr *iwmr = iwsrq->iwpbl->iwmr;
++ 
++ 		refcount_dec(&iwmr->user_ring_refs);
++ 	}
++ 	irdma_free_rsrc(rf, rf->allocated_srqs, iwsrq->srq_num);
++ 	return err_code;
++ }
++ 
++ /**
++  * irdma_query_srq - get SRQ attributes
++  * @ibsrq: the SRQ to query
++  * @attr: the attributes of the SRQ
++  */
++ static int irdma_query_srq(struct ib_srq *ibsrq, struct ib_srq_attr *attr)
++ {
++ 	struct irdma_srq *iwsrq = to_iwsrq(ibsrq);
++ 
++ 	attr->max_wr = iwsrq->max_wr;
++ 	attr->max_sge = iwsrq->sc_srq.srq_uk.max_srq_frag_cnt;
++ 	attr->srq_limit = iwsrq->sc_srq.srq_limit;
++ 
++ 	return 0;
++ }
++ 
+++>>>>>>> f67d8a08f60c (RDMA/irdma: Add refcounting to user ring MRs)
+  static inline int cq_validate_flags(u32 flags, u8 hw_rev)
+  {
+ -	/* GEN1/2 does not support CQ create flags */
+ -	if (hw_rev <= IRDMA_GEN_2)
+ +	/* GEN1 does not support CQ create flags */
+ +	if (hw_rev == IRDMA_GEN_1)
+  		return flags ? -EOPNOTSUPP : 0;
+  
+  	return flags & ~IB_UVERBS_CQ_FLAGS_TIMESTAMP_COMPLETION ? -EOPNOTSUPP : 0;
+diff --git a/drivers/infiniband/hw/irdma/utils.c b/drivers/infiniband/hw/irdma/utils.c
+index 7887230c867b..25c48e7315f2 100644
+--- a/drivers/infiniband/hw/irdma/utils.c
++++ b/drivers/infiniband/hw/irdma/utils.c
+@@ -1139,6 +1139,12 @@ void irdma_free_qp_rsrc(struct irdma_qp *iwqp)
+ 	iwqp->kqp.dma_mem.va = NULL;
+ 	kfree(iwqp->kqp.sq_wrid_mem);
+ 	kfree(iwqp->kqp.rq_wrid_mem);
++
++	if (iwqp->user_mode && iwqp->iwpbl) {
++		struct irdma_mr *iwmr = iwqp->iwpbl->iwmr;
++
++		refcount_dec(&iwmr->user_ring_refs);
++	}
+ }
+ 
+ /**
+* Unmerged path drivers/infiniband/hw/irdma/verbs.c

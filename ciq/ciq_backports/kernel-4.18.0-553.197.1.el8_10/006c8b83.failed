@@ -1,0 +1,130 @@
+net: gso: limit recursive IP-in-IP segmentation
+
+jira KERNEL-2037
+cve CVE-2026-98853
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Zihan Xi <zihanx@nebusec.ai>
+commit 006c8b834aed8b02bd8fb9fb05e9e7ead37d1763
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/006c8b83.failed
+
+IP-in-IP GSO can re-enter inet_gso_segment() or ipv6_gso_segment()
+for each nested IP header. encap_level tracks header bytes, not callback
+depth, so a deep chain can exhaust the kernel stack. Making
+inet_gso_segment() stackable introduced unbounded IPv4 nesting; IPIP
+GSO/TSO later made the path reachable. The IPv6 stackable path was
+introduced separately and uses the same guard.
+
+Count IPv4 and IPv6 GSO handler entries in skb_gso_cb, initialized once
+per top-level GSO operation and preserved across GRE/UDP context changes.
+Use the existing IP_TUNNEL_RECURSION_LIMIT for both handlers. The first
+five entries pass, and the sixth returns -EINVAL before dispatching
+another GSO callback.
+
+Fixes: 3347c9602955 ("ipv4: gso: make inet_gso_segment() stackable")
+	Cc: stable@vger.kernel.org
+	Reported-by: Vega <vega@nebusec.ai>
+Closes: https://lore.kernel.org/all/cover.1790157745.git.zihanx@nebusec.ai/
+Assisted-by: LLM
+Co-developed-by: Luxing Yin <root@tr0jan.top>
+	Signed-off-by: Luxing Yin <root@tr0jan.top>
+	Signed-off-by: Zihan Xi <zihanx@nebusec.ai>
+	Reviewed-by: Willem de Bruijn <willemb@google.com>
+Link: https://patch.msgid.link/20260924051521.32568-2-zihanx@nebusec.ai
+	Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+(cherry picked from commit 006c8b834aed8b02bd8fb9fb05e9e7ead37d1763)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	include/net/gso.h
+#	net/core/gso.c
+#	net/ipv6/ip6_offload.c
+diff --cc net/ipv6/ip6_offload.c
+index aaffced15c29,700f1861d8eb..000000000000
+--- a/net/ipv6/ip6_offload.c
++++ b/net/ipv6/ip6_offload.c
+@@@ -19,25 -15,46 +19,31 @@@
+  #include <net/inet_common.h>
+  #include <net/tcp.h>
+  #include <net/udp.h>
+++<<<<<<< HEAD
+++=======
++ #include <net/gro.h>
++ #include <net/gso.h>
++ #include <net/ip_tunnels.h>
+++>>>>>>> 006c8b834aed (net: gso: limit recursive IP-in-IP segmentation)
+  
+  #include "ip6_offload.h"
+ -#include "tcpv6_offload.c"
+  
+ -static int ipv6_gro_pull_exthdrs(struct sk_buff *skb, int off, int proto)
+ -{
+ -	const struct net_offload *ops = NULL;
+ -	struct ipv6_opt_hdr *opth;
+ -
+ -	for (;;) {
+ -		int len;
+ -
+ -		ops = rcu_dereference(inet6_offloads[proto]);
+ -
+ -		if (unlikely(!ops))
+ -			break;
+ -
+ -		if (!(ops->flags & INET6_PROTO_GSO_EXTHDR))
+ -			break;
+ -
+ -		opth = skb_gro_header(skb, off + sizeof(*opth), off);
+ -		if (unlikely(!opth))
+ -			break;
+ -
+ -		len = ipv6_optlen(opth);
+ -
+ -		opth = skb_gro_header(skb, off + len, off);
+ -		if (unlikely(!opth))
+ -			break;
+ -		proto = opth->nexthdr;
+ +/* All GRO functions are always builtin, except UDP over ipv6, which lays in
+ + * ipv6 module, as it depends on UDPv6 lookup function, so we need special care
+ + * when ipv6 is built as a module
+ + */
+ +#if IS_BUILTIN(CONFIG_IPV6)
+ +#define INDIRECT_CALL_L4(f, f2, f1, ...) INDIRECT_CALL_2(f, f2, f1, __VA_ARGS__)
+ +#else
+ +#define INDIRECT_CALL_L4(f, f2, f1, ...) INDIRECT_CALL_1(f, f2, __VA_ARGS__)
+ +#endif
+  
+ -		off += len;
+ -	}
+ -
+ -	skb_gro_pull(skb, off - skb_gro_receive_network_offset(skb));
+ -	return proto;
+ -}
+ +#define indirect_call_gro_receive_l4(f2, f1, cb, head, skb)	\
+ +({								\
+ +	unlikely(gro_recursion_inc_test(skb)) ?			\
+ +		NAPI_GRO_CB(skb)->flush |= 1, NULL :		\
+ +		INDIRECT_CALL_L4(cb, f2, f1, head, skb);	\
+ +})
+  
+  static int ipv6_gso_pull_exthdrs(struct sk_buff *skb, int proto)
+  {
+* Unmerged path include/net/gso.h
+* Unmerged path net/core/gso.c
+* Unmerged path include/net/gso.h
+* Unmerged path net/core/gso.c
+diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c
+index 527b580c2eba..84ed05fb106a 100644
+--- a/net/ipv4/af_inet.c
++++ b/net/ipv4/af_inet.c
+@@ -1342,6 +1342,9 @@ struct sk_buff *inet_gso_segment(struct sk_buff *skb,
+ 	int id;
+ 
+ 	skb_reset_network_header(skb);
++	if (unlikely(gso_recursion_inc_test(skb,
++					   IP_TUNNEL_RECURSION_LIMIT)))
++		goto out;
+ 	nhoff = skb_network_header(skb) - skb_mac_header(skb);
+ 	if (unlikely(!pskb_may_pull(skb, sizeof(*iph))))
+ 		goto out;
+* Unmerged path net/ipv6/ip6_offload.c

@@ -1,0 +1,184 @@
+switch nfsd_client_rmdir() to use of simple_recursive_removal()
+
+jira KERNEL-2037
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Al Viro <viro@zeniv.linux.org.uk>
+commit b7a14708aafeb12730ab23de8ecedd14f401a30c
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/b7a14708.failed
+
+nfsd_client_rmdir() open-codes a subset of simple_recursive_removal().
+Conversion to calling simple_recursive_removal() allows to clean things
+up quite a bit.
+
+While we are at it, nfsdfs_create_files() doesn't need to mess with "pick
+the reference to struct nfsdfs_client from the already created parent" -
+the caller already knows it (that's where the parent got it from,
+after all), so we might as well just pass it as an explicit argument.
+So __get_nfsdfs_client() is only needed in get_nfsdfs_client() and
+can be folded in there.
+
+Incidentally, the locking in get_nfsdfs_client() is too heavy - we don't
+need ->i_rwsem for that, ->i_lock serves just fine.
+
+	Reviewed-by: Jeff Layton <jlayton@kernel.org>
+	Tested-by: Jeff Layton <jlayton@kernel.org>
+	Acked-by: Chuck Lever <chuck.lever@oracle.com>
+	Acked-by: Christian Brauner <brauner@kernel.org>
+	Signed-off-by: Al Viro <viro@zeniv.linux.org.uk>
+(cherry picked from commit b7a14708aafeb12730ab23de8ecedd14f401a30c)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/nfsd/nfsctl.c
+diff --cc fs/nfsd/nfsctl.c
+index 26fe08514f86,50df5e9d0069..000000000000
+--- a/fs/nfsd/nfsctl.c
++++ b/fs/nfsd/nfsctl.c
+@@@ -1208,57 -1188,76 +1208,108 @@@ out_err
+  	goto out;
+  }
+  
+++<<<<<<< HEAD
+ +static void clear_ncl(struct inode *inode)
+++=======
++ #if IS_ENABLED(CONFIG_SUNRPC_GSS)
++ static int __nfsd_symlink(struct inode *dir, struct dentry *dentry,
++ 			  umode_t mode, const char *content)
+  {
+- 	struct nfsdfs_client *ncl = inode->i_private;
++ 	struct inode *inode;
+  
+- 	inode->i_private = NULL;
+- 	kref_put(&ncl->cl_ref, ncl->cl_release);
++ 	inode = nfsd_get_inode(dir->i_sb, mode);
++ 	if (!inode)
++ 		return -ENOMEM;
++ 
++ 	inode->i_link = (char *)content;
++ 	inode->i_size = strlen(content);
++ 
++ 	d_add(dentry, inode);
++ 	inc_nlink(dir);
++ 	fsnotify_create(dir, dentry);
++ 	return 0;
+  }
+  
+- static struct nfsdfs_client *__get_nfsdfs_client(struct inode *inode)
++ /*
++  * @content is assumed to be a NUL-terminated string that lives
++  * longer than the symlink itself.
++  */
++ static void _nfsd_symlink(struct dentry *parent, const char *name,
++ 			  const char *content)
+  {
+- 	struct nfsdfs_client *nc = inode->i_private;
++ 	struct inode *dir = parent->d_inode;
++ 	struct dentry *dentry;
++ 	int ret;
+  
+- 	if (nc)
+- 		kref_get(&nc->cl_ref);
+- 	return nc;
++ 	inode_lock(dir);
++ 	dentry = d_alloc_name(parent, name);
++ 	if (!dentry)
++ 		goto out;
++ 	ret = __nfsd_symlink(d_inode(parent), dentry, S_IFLNK | 0777, content);
++ 	if (ret)
++ 		dput(dentry);
++ out:
++ 	inode_unlock(dir);
++ }
++ #else
++ static inline void _nfsd_symlink(struct dentry *parent, const char *name,
++ 				 const char *content)
++ {
++ }
++ 
++ #endif
++ 
++ static void clear_ncl(struct dentry *dentry)
+++>>>>>>> b7a14708aafe (switch nfsd_client_rmdir() to use of simple_recursive_removal())
++ {
++ 	struct inode *inode = d_inode(dentry);
++ 	struct nfsdfs_client *ncl = inode->i_private;
++ 
++ 	spin_lock(&inode->i_lock);
++ 	inode->i_private = NULL;
++ 	spin_unlock(&inode->i_lock);
++ 	kref_put(&ncl->cl_ref, ncl->cl_release);
+  }
+  
+  struct nfsdfs_client *get_nfsdfs_client(struct inode *inode)
+  {
+  	struct nfsdfs_client *nc;
+  
+- 	inode_lock_shared(inode);
+- 	nc = __get_nfsdfs_client(inode);
+- 	inode_unlock_shared(inode);
++ 	spin_lock(&inode->i_lock);
++ 	nc = inode->i_private;
++ 	if (nc)
++ 		kref_get(&nc->cl_ref);
++ 	spin_unlock(&inode->i_lock);
+  	return nc;
+  }
+++<<<<<<< HEAD
+ +/* from __rpc_unlink */
+ +static void nfsdfs_remove_file(struct inode *dir, struct dentry *dentry)
+ +{
+ +	int ret;
+ +
+ +	clear_ncl(d_inode(dentry));
+ +	dget(dentry);
+ +	ret = simple_unlink(dir, dentry);
+ +	d_delete(dentry);
+ +	dput(dentry);
+ +	WARN_ON_ONCE(ret);
+ +}
+ +
+ +static void nfsdfs_remove_files(struct dentry *root)
+ +{
+ +	struct dentry *dentry, *tmp;
+ +
+ +	list_for_each_entry_safe(dentry, tmp, &root->d_subdirs, d_child) {
+ +		if (!simple_positive(dentry)) {
+ +			WARN_ON_ONCE(1); /* I think this can't happen? */
+ +			continue;
+ +		}
+ +		nfsdfs_remove_file(d_inode(root), dentry);
+ +	}
+ +}
+++=======
+++>>>>>>> b7a14708aafe (switch nfsd_client_rmdir() to use of simple_recursive_removal())
+  
+  /* XXX: cut'n'paste from simple_fill_super; figure out if we could share
+   * code instead. */
+@@@ -1323,20 -1323,7 +1375,24 @@@ struct dentry *nfsd_client_mkdir(struc
+  /* Taken from __rpc_rmdir: */
+  void nfsd_client_rmdir(struct dentry *dentry)
+  {
+++<<<<<<< HEAD
+ +	struct inode *dir = d_inode(dentry->d_parent);
+ +	struct inode *inode = d_inode(dentry);
+ +	int ret;
+ +
+ +	inode_lock(dir);
+ +	nfsdfs_remove_files(dentry);
+ +	clear_ncl(inode);
+ +	dget(dentry);
+ +	ret = simple_rmdir(dir, dentry);
+ +	WARN_ON_ONCE(ret);
+ +	fsnotify_dirent(dir, dentry, FS_DELETE | FS_ISDIR);
+ +	d_delete(dentry);
+ +	dput(dentry);
+ +	inode_unlock(dir);
+++=======
++ 	simple_recursive_removal(dentry, clear_ncl);
+++>>>>>>> b7a14708aafe (switch nfsd_client_rmdir() to use of simple_recursive_removal())
+  }
+  
+  static int nfsd_fill_super(struct super_block *sb, struct fs_context *fc)
+* Unmerged path fs/nfsd/nfsctl.c

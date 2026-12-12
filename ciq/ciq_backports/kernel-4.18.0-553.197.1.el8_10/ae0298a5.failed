@@ -1,0 +1,118 @@
+mm/memory: constrain generic_access_phys() to page boundary
+
+jira KERNEL-2037
+cve CVE-2026-138867
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Luxiao Xu <rakukuip@gmail.com>
+commit ae0298a5fbeff32951c0d31398ccec97ec6aa0ea
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/ae0298a5.failed
+
+This patch addresses an issue in generic_access_phys() where accessing
+memory across page boundaries in PFNMAP VMAs assumes physical pages are
+contiguous, which can lead to accessing unintended physical memory or
+exceeding VMA boundaries.
+
+generic_access_phys() improperly validates the memory access range: it
+only validates the start address using follow_pfnmap_start() and passes
+PAGE_ALIGN(len + offset) to ioremap_prot().
+
+This poses two problems:
+1. In PFNMAP VMAs, consecutive virtual pages are not guaranteed to be
+   physically contiguous, and individual PTEs may have different access
+   permissions or writability.
+2. The mapping may cross VMA boundaries if len extends beyond vma->vm_end.
+
+Constrain the access in generic_access_phys() to at most the current page
+boundary (PAGE_SIZE - offset) and map only a single PAGE_SIZE via
+ioremap_prot().  Since the caller __access_remote_vm() already loops over
+the requested length and handles partial transfers, it will naturally
+iterate over the remaining pages.
+
+Also add a missing (resource_size_t) cast during PFN re-validation to
+avoid truncation on 32-bit PAE systems.
+
+Link: https://lore.kernel.org/e06e28a46c2a176238f03b5740df0913e57c2861.1788842306.git.rakukuip@gmail.com
+Fixes: 9cb12d7b4cca ("mm/memory.c: actually remap enough memory")
+	Signed-off-by: Luxiao Xu <rakukuip@gmail.com>
+	Signed-off-by: Ren Wei <weir@nebusec.ai>
+	Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+	Reported-by: Vega <vega@nebusec.ai>
+	Suggested-by: David Hildenbrand <david@kernel.org>
+	Acked-by: David Hildenbrand (Arm) <david@kernel.org>
+Assisted-by: LLM
+	Cc: Grazvydas Ignotas <notasas@gmail.com>
+	Cc: Liam R. Howlett <liam@infradead.org>
+	Cc: Lorenzo Stoakes <ljs@kernel.org>
+	Cc: Michal Hocko <mhocko@suse.com>
+	Cc: Mike Rapoport <rppt@kernel.org>
+	Cc: Suren Baghdasaryan <surenb@google.com>
+	Cc: Vlastimil Babka <vbabka@kernel.org>
+	Cc: <stable@vger.kernel.org>
+(cherry picked from commit ae0298a5fbeff32951c0d31398ccec97ec6aa0ea)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	mm/memory.c
+diff --cc mm/memory.c
+index 5052fbb5c710,926276d41920..000000000000
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@@ -4816,17 -7124,45 +4816,49 @@@ int generic_access_phys(struct vm_area_
+  			void *buf, int len, int write)
+  {
+  	resource_size_t phys_addr;
+ -	pgprot_t prot = __pgprot(0);
+ +	unsigned long prot = 0;
+  	void __iomem *maddr;
+ -	int offset = offset_in_page(addr);
+ -	int ret = -EINVAL;
+ -	bool writable;
+ -	struct follow_pfnmap_args args = { .vma = vma, .address = addr };
+ +	int offset = addr & (PAGE_SIZE-1);
+  
+++<<<<<<< HEAD
+ +	if (follow_phys(vma, addr, write, &prot, &phys_addr))
+++=======
++ 	/*
++ 	 * Limit access to one page at a time, as that's what follow_pfnmap_start()
++ 	 * guarantees; expect the caller to retry to read larger ranges.
++ 	 */
++ 	len = min_t(int, len, PAGE_SIZE - offset);
++ 
++ retry:
++ 	if (follow_pfnmap_start(&args))
+  		return -EINVAL;
++ 	prot = args.pgprot;
++ 	phys_addr = (resource_size_t)args.pfn << PAGE_SHIFT;
++ 	writable = args.writable;
++ 	follow_pfnmap_end(&args);
+  
+- 	maddr = ioremap_prot(phys_addr, PAGE_ALIGN(len + offset), prot);
++ 	if ((write & FOLL_WRITE) && !writable)
+++>>>>>>> ae0298a5fbef (mm/memory: constrain generic_access_phys() to page boundary)
++ 		return -EINVAL;
++ 
++ 	maddr = ioremap_prot(phys_addr, PAGE_SIZE, prot);
+  	if (!maddr)
+  		return -ENOMEM;
+  
+++<<<<<<< HEAD
+++=======
++ 	if (follow_pfnmap_start(&args))
++ 		goto out_unmap;
++ 
++ 	if ((pgprot_val(prot) != pgprot_val(args.pgprot)) ||
++ 	    (phys_addr != ((resource_size_t)args.pfn << PAGE_SHIFT)) ||
++ 	    (writable != args.writable)) {
++ 		follow_pfnmap_end(&args);
++ 		iounmap(maddr);
++ 		goto retry;
++ 	}
++ 
+++>>>>>>> ae0298a5fbef (mm/memory: constrain generic_access_phys() to page boundary)
+  	if (write)
+  		memcpy_toio(maddr + offset, buf, len);
+  	else
+* Unmerged path mm/memory.c

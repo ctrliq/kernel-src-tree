@@ -1,0 +1,128 @@
+xfs: refuse a pNFS LAYOUTCOMMIT of a range without blocks
+
+jira KERNEL-2037
+cve CVE-2026-99679
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Daejun Park <daejun7.park@samsung.com>
+commit bcf0b7f18ad11e1d410e82ffef678705eff0a317
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/bcf0b7f1.failed
+
+A client can commit a hole in a LAYOUTCOMMIT, because nfsd does not
+check the extents against its layouts. xfs_iomap_write_unwritten() then
+allocates written blocks there. A large hole overruns the block
+reservation and shuts XFS down. A small one exposes stale data.
+
+Refuse such a range with -EIO, using XFS_BMAPI_CONVERT_ONLY.
+
+Link: https://lore.kernel.org/r/20261014130834.GB15773@lst.de
+Fixes: 527851124d10 ("xfs: implement pNFS export operations")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Daejun Park <daejun7.park@samsung.com>
+	Reviewed-by: Christoph Hellwig <hch@lst.de>
+	Signed-off-by: Carlos Maiolino <cem@kernel.org>
+(cherry picked from commit bcf0b7f18ad11e1d410e82ffef678705eff0a317)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/xfs/xfs_ioend.c
+#	fs/xfs/xfs_iomap.h
+diff --cc fs/xfs/xfs_iomap.h
+index ca42c0da9518,8fc0c6fc8bea..000000000000
+--- a/fs/xfs/xfs_iomap.h
++++ b/fs/xfs/xfs_iomap.h
+@@@ -10,11 -10,13 +10,18 @@@
+  
+  struct xfs_inode;
+  struct xfs_bmbt_irec;
+ -struct xfs_zone_alloc_ctx;
+  
+  int xfs_iomap_write_direct(struct xfs_inode *ip, xfs_fileoff_t offset_fsb,
+++<<<<<<< HEAD
+ +		xfs_fileoff_t count_fsb, struct xfs_bmbt_irec *imap,
+ +		u64 *sequence);
+ +int xfs_iomap_write_unwritten(struct xfs_inode *, xfs_off_t, xfs_off_t, bool);
+++=======
++ 		xfs_fileoff_t count_fsb, unsigned int flags,
++ 		struct xfs_bmbt_irec *imap, u64 *sequence);
++ int xfs_iomap_write_unwritten(struct xfs_inode *ip, xfs_off_t offset,
++ 		xfs_off_t count, bool update_isize, uint32_t bmapi_flags);
+++>>>>>>> bcf0b7f18ad1 (xfs: refuse a pNFS LAYOUTCOMMIT of a range without blocks)
+  xfs_fileoff_t xfs_iomap_eof_align_last_fsb(struct xfs_inode *ip,
+  		xfs_fileoff_t end_fsb);
+  
+* Unmerged path fs/xfs/xfs_ioend.c
+diff --git a/fs/xfs/xfs_file.c b/fs/xfs/xfs_file.c
+index 461f87b86d6d..a5ef08a75211 100644
+--- a/fs/xfs/xfs_file.c
++++ b/fs/xfs/xfs_file.c
+@@ -499,7 +499,7 @@ xfs_dio_write_end_io(
+ 	 * they are converted.
+ 	 */
+ 	if (flags & IOMAP_DIO_UNWRITTEN) {
+-		error = xfs_iomap_write_unwritten(ip, offset, size, true);
++		error = xfs_iomap_write_unwritten(ip, offset, size, true, 0);
+ 		goto out;
+ 	}
+ 
+* Unmerged path fs/xfs/xfs_ioend.c
+diff --git a/fs/xfs/xfs_iomap.c b/fs/xfs/xfs_iomap.c
+index 631c06544689..6337c2bb32a6 100644
+--- a/fs/xfs/xfs_iomap.c
++++ b/fs/xfs/xfs_iomap.c
+@@ -523,7 +523,8 @@ xfs_iomap_write_unwritten(
+ 	xfs_inode_t	*ip,
+ 	xfs_off_t	offset,
+ 	xfs_off_t	count,
+-	bool		update_isize)
++	bool		update_isize,
++	uint32_t	bmapi_flags)
+ {
+ 	xfs_mount_t	*mp = ip->i_mount;
+ 	xfs_fileoff_t	offset_fsb;
+@@ -585,8 +586,21 @@ xfs_iomap_write_unwritten(
+ 		 */
+ 		nimaps = 1;
+ 		error = xfs_bmapi_write(tp, ip, offset_fsb, count_fsb,
+-					XFS_BMAPI_CONVERT, resblks, &imap,
+-					&nimaps);
++					XFS_BMAPI_CONVERT | bmapi_flags,
++					resblks, &imap, &nimaps);
++		if (error == -ENOSR && (bmapi_flags & XFS_BMAPI_CONVERT_ONLY)) {
++			/*
++			 * Nothing was mapped: the rest of the range starts
++			 * with a hole or a delalloc extent. Nothing was
++			 * changed either, but xfs_iext_count_extend() may
++			 * have logged the inode, and cancelling a dirty
++			 * transaction shuts the filesystem down. Commit it,
++			 * as xfs_alloc_file_space() does on -ENOSR.
++			 */
++			error = xfs_trans_commit(tp);
++			xfs_iunlock(ip, XFS_ILOCK_EXCL);
++			return error ? error : -EIO;
++		}
+ 		if (error)
+ 			goto error_on_bmapi_transaction;
+ 
+* Unmerged path fs/xfs/xfs_iomap.h
+diff --git a/fs/xfs/xfs_pnfs.c b/fs/xfs/xfs_pnfs.c
+index 32269dd6bae0..fce5f6314cc5 100644
+--- a/fs/xfs/xfs_pnfs.c
++++ b/fs/xfs/xfs_pnfs.c
+@@ -270,7 +270,14 @@ xfs_fs_commit_blocks(
+ 					(end - 1) >> PAGE_SHIFT);
+ 		WARN_ON_ONCE(error);
+ 
+-		error = xfs_iomap_write_unwritten(ip, start, length, false);
++		/*
++		 * A client may only write to blocks that a layout handed out,
++		 * and xfs_fs_map_blocks() allocates blocks for any hole in a
++		 * write layout, so refuse to allocate blocks for a hole or a
++		 * delalloc extent in the committed range.
++		 */
++		error = xfs_iomap_write_unwritten(ip, start, length, false,
++				XFS_BMAPI_CONVERT_ONLY);
+ 		if (error)
+ 			goto out_drop_iolock;
+ 	}

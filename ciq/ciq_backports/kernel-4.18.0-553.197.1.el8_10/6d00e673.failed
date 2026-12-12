@@ -1,0 +1,103 @@
+KVM: nVM: Ensure INVVPID is emulated on the correct physical CPU
+
+jira KERNEL-2037
+cve CVE-2026-89932
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Yosry Ahmed <yosry@kernel.org>
+commit 6d00e67326d831e6e610933a3800712f4ffe6ec1
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/6d00e673.failed
+
+When emulating INVVPID, KVM executes INVVPID on the physical CPU using
+vpid02 (instead of the L1 assigned VPID), after doing some validations
+on the operands. However, it is possible that the physical CPU KVM
+executes INVVPID on is different from the CPU L2 is running on.
+
+For example, in the following scenario:
+- L2 runs on CPU #1 and exits to L1 (vmx->nested.vmcs02.cpu=1)
+- L1 migrates to CPU #2 and executes INVVPID
+- KVM executes INVVPID on CPU #2
+- L1 migrates back to CPU #1 and runs L2 (vmx->nested.vmcs02.cpu=1)
+
+The TLB entries on CPU #1 are never invalidated, because INVVPID was
+executed on CPU #2, and vmcs02 never ran on a different pCPU (i.e.
+vmx_vcpu_load_vmcs() will *not* request KVM_REQ_TLB_FLUSH).
+
+Ensure that INVVPID is being executed on the same pCPU that L2 last ran
+on, and if not, fallback to clearing last_vpid=0 to trigger a full VPID
+flush on the next nested VM-Enter (as KVM will detect L1 using a
+different VPID for L2). If L2 ends up running on a different pCPU, KVM
+will flush the TLB anyway through vmx_vcpu_load_vmcs().
+
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Yosry Ahmed <yosry@kernel.org>
+	Reviewed-by: Kai Huang <kai.huang@intel.com>
+Link: https://patch.msgid.link/20260616214652.2157032-4-yosry@kernel.org
+	Signed-off-by: Sean Christopherson <seanjc@google.com>
+(cherry picked from commit 6d00e67326d831e6e610933a3800712f4ffe6ec1)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/x86/kvm/vmx/nested.c
+diff --cc arch/x86/kvm/vmx/nested.c
+index 332858aa0f87,6501fb314575..000000000000
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@@ -5608,8 -6072,8 +5608,9 @@@ static int handle_invvpid(struct kvm_vc
+  		u64 vpid;
+  		u64 gla;
+  	} operand;
+ +	u16 vpid02;
+  	int r, gpr_index;
++ 	int cpu;
+  
+  	if (!(vmx->nested.msrs.secondary_ctls_high &
+  	      SECONDARY_EXEC_ENABLE_VPID) ||
+@@@ -5651,30 -6122,19 +5652,45 @@@
+  	 * and never explicitly flush vpid01.  INVVPID targets a VPID, not a
+  	 * VMCS, and so whether or not the current vmcs12 has VPID enabled is
+  	 * irrelevant (and there may not be a loaded vmcs12).
++ 	 *
++ 	 * If vmcs02 was last loaded on a different pCPU, then defer the flush
++ 	 * by invalidating the nested VPID tracking to ensure that KVM performs
++ 	 * the invalidation on the correct pCPU.
+  	 */
+++<<<<<<< HEAD
+ +	vpid02 = nested_get_vpid02(vcpu);
+ +	switch (type) {
+ +	case VMX_VPID_EXTENT_INDIVIDUAL_ADDR:
+ +		if (!operand.vpid ||
+ +		    is_noncanonical_address(operand.gla, vcpu))
+ +			return nested_vmx_fail(vcpu,
+ +				VMXERR_INVALID_OPERAND_TO_INVEPT_INVVPID);
+ +		vpid_sync_vcpu_addr(vpid02, operand.gla);
+ +		break;
+ +	case VMX_VPID_EXTENT_SINGLE_CONTEXT:
+ +	case VMX_VPID_EXTENT_SINGLE_NON_GLOBAL:
+ +		if (!operand.vpid)
+ +			return nested_vmx_fail(vcpu,
+ +				VMXERR_INVALID_OPERAND_TO_INVEPT_INVVPID);
+ +		vpid_sync_context(vpid02);
+ +		break;
+ +	case VMX_VPID_EXTENT_ALL_CONTEXT:
+ +		vpid_sync_context(vpid02);
+ +		break;
+ +	default:
+ +		WARN_ON_ONCE(1);
+ +		return kvm_skip_emulated_instruction(vcpu);
+ +	}
+++=======
++ 	cpu = get_cpu();
++ 	if (cpu != vmx->nested.vmcs02.cpu)
++ 		vmx->nested.last_vpid = 0;
++ 	else if (type == VMX_VPID_EXTENT_INDIVIDUAL_ADDR)
++ 		vpid_sync_vcpu_addr(nested_get_vpid02(vcpu), operand.gla);
++ 	else
++ 		vpid_sync_context(nested_get_vpid02(vcpu));
++ 	put_cpu();
+++>>>>>>> 6d00e67326d8 (KVM: nVM: Ensure INVVPID is emulated on the correct physical CPU)
+  
+  	/*
+  	 * Sync the shadow page tables if EPT is disabled, L1 is invalidating
+* Unmerged path arch/x86/kvm/vmx/nested.c

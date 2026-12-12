@@ -1,0 +1,177 @@
+ovl: set OVL_WHITEOUTS before publishing the upper dir
+
+jira KERNEL-2037
+cve CVE-2026-99424
+Rebuild_History Non-Buildable kernel-4.18.0-553.197.1.el8_10
+commit-author Chris Mason <mason@kernel.org>
+commit cbec8610ec5aaf35df50094ff639febc23f20773
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.197.1.el8_10/cbec8610.failed
+
+Listing a directory while it is copied up causes a use-after-free of
+the readdir cache.
+
+A merge directory must never be iterated as a real upper directory:
+that mode frees the cache in OVL_I(inode)->cache without looking at
+its refcount, while files opened in merged mode still use it.
+ovl_copy_up_workdir() publishes the upper dentry before it sets
+OVL_WHITEOUTS, and ovl_dir_open() samples both without a lock, so an
+open between the two stores finds the upper directory and takes it
+for a real one.
+
+With a delay between the two stores, an unprivileged process that
+listed a directory during its copy-up saw only "." and "..", and its
+next getdents freed the readdir cache of another descriptor.
+
+Fix this by setting OVL_WHITEOUTS before ovl_inode_update(), so that
+ovl_dir_reset() agrees with ovl_dir_open(), and by testing
+OVL_TYPE_MERGE() of the path type in ovl_dir_open(), so that an open
+that observes the upper dentry never iterates a merge dir as a real
+dir, regardless of the order in which it observes the flag.
+
+Fixes: b79e05aaa166 ("ovl: no direct iteration for dir with origin xattr")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Chris Mason <mason@kernel.org>
+	Signed-off-by: Josef Bacik <josef@toxicpanda.com>
+[amir: test OVL_TYPE_MERGE() instead of smp_rmb() in ovl_dir_open()]
+Link: https://lore.kernel.org/linux-unionfs/CAOQ4uxh-1J2OBjnDVbrrrjy1puSOW0kABvghN85ih6dtKUBTyA@mail.gmail.com/
+	Signed-off-by: Amir Goldstein <amir73il@gmail.com>
+(cherry picked from commit cbec8610ec5aaf35df50094ff639febc23f20773)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/overlayfs/copy_up.c
+#	fs/overlayfs/readdir.c
+diff --cc fs/overlayfs/copy_up.c
+index 7c51ca835fc7,92b3d08a0234..000000000000
+--- a/fs/overlayfs/copy_up.c
++++ b/fs/overlayfs/copy_up.c
+@@@ -597,50 -755,75 +597,59 @@@ static int ovl_copy_up_workdir(struct o
+  		.link = c->link
+  	};
+  
+ -	scoped_class(copy_up_creds, copy_up_creds, c->dentry) {
+ -		if (IS_ERR(copy_up_creds))
+ -			return PTR_ERR(copy_up_creds);
+ +	/* workdir and destdir could be the same when copying up to indexdir */
+ +	err = -EIO;
+ +	if (lock_rename(c->workdir, c->destdir) != NULL)
+ +		goto unlock;
+ +
+ +	err = ovl_prep_cu_creds(c->dentry, &cc);
+ +	if (err)
+ +		goto unlock;
+  
+ -		ovl_start_write(c->dentry);
+ -		temp = ovl_create_temp(ofs, c->workdir, &cattr);
+ -		ovl_end_write(c->dentry);
+ -	}
+ +	temp = ovl_create_temp(c->workdir, &cattr);
+ +	ovl_revert_cu_creds(&cc);
+  
+ +	err = PTR_ERR(temp);
+  	if (IS_ERR(temp))
+ -		return PTR_ERR(temp);
+ +		goto unlock;
+  
+ -	/*
+ -	 * Copy up data first and then xattrs. Writing data after
+ -	 * xattrs will remove security.capability xattr automatically.
+ -	 */
+ -	path.dentry = temp;
+ -	err = ovl_copy_up_data(c, &path);
+ -	ovl_start_write(c->dentry);
+ +	err = ovl_copy_up_inode(c, temp);
+  	if (err)
+ -		goto cleanup_unlocked;
+ +		goto cleanup;
+  
+  	if (S_ISDIR(c->stat.mode) && c->indexed) {
+ -		err = ovl_create_index(c->dentry, c->origin_fh, temp);
+ +		err = ovl_create_index(c->dentry, c->lowerpath.dentry, temp);
+  		if (err)
+ -			goto cleanup_unlocked;
+ -	}
+ -
+ -	/*
+ -	 * We cannot hold lock_rename() throughout this helper, because of
+ -	 * lock ordering with sb_writers, which shouldn't be held when calling
+ -	 * ovl_copy_up_data(), so lock workdir and destdir and make sure that
+ -	 * temp wasn't moved before copy up completion or cleanup.
+ -	 */
+ -	rd.mnt_idmap = ovl_upper_mnt_idmap(ofs);
+ -	rd.old_parent = c->workdir;
+ -	rd.new_parent = c->destdir;
+ -	rd.flags = 0;
+ -	err = start_renaming_dentry(&rd, 0, temp,
+ -				    &QSTR_LEN(c->destname.name, c->destname.len));
+ -	if (err) {
+ -		/* temp or workdir moved underneath us? map to -EIO */
+ -		err = -EIO;
+ +			goto cleanup;
+  	}
+ -	if (err)
+ -		goto cleanup_unlocked;
+  
+ -	err = ovl_copy_up_metadata(c, temp);
+ -	if (!err)
+ -		err = ovl_do_rename_rd(&rd);
+ -	end_renaming(&rd);
+ +	upper = lookup_one_len(c->destname.name, c->destdir, c->destname.len);
+ +	err = PTR_ERR(upper);
+ +	if (IS_ERR(upper))
+ +		goto cleanup;
+  
+ +	err = ovl_do_rename(wdir, temp, udir, upper, 0);
+ +	dput(upper);
+  	if (err)
+ -		goto cleanup_unlocked;
+ -
+ -	inode = d_inode(c->dentry);
+ -	if (c->metacopy_digest)
+ -		ovl_set_flag(OVL_HAS_DIGEST, inode);
+ -	else
+ -		ovl_clear_flag(OVL_HAS_DIGEST, inode);
+ -	ovl_clear_flag(OVL_VERIFIED_DIGEST, inode);
+ +		goto cleanup;
+  
+  	if (!c->metacopy)
+++<<<<<<< HEAD
+ +		ovl_set_upperdata(d_inode(c->dentry));
+ +	inode = d_inode(c->dentry);
+ +	ovl_inode_update(inode, temp);
+ +	if (S_ISDIR(inode->i_mode))
+ +		ovl_set_flag(OVL_WHITEOUTS, inode);
+ +unlock:
+ +	unlock_rename(c->workdir, c->destdir);
+++=======
++ 		ovl_set_upperdata(inode);
++ 	if (S_ISDIR(inode->i_mode))
++ 		ovl_set_flag(OVL_WHITEOUTS, inode);
++ 	ovl_inode_update(inode, temp);
++ out:
++ 	ovl_end_write(c->dentry);
+++>>>>>>> cbec8610ec5a (ovl: set OVL_WHITEOUTS before publishing the upper dir)
+  
+  	return err;
+  
+diff --cc fs/overlayfs/readdir.c
+index 5400d1e2a01f,ba542a192012..000000000000
+--- a/fs/overlayfs/readdir.c
++++ b/fs/overlayfs/readdir.c
+@@@ -944,7 -1055,8 +944,12 @@@ static int ovl_dir_open(struct inode *i
+  		return PTR_ERR(realfile);
+  	}
+  	od->realfile = realfile;
+++<<<<<<< HEAD
+ +	od->is_real = ovl_dir_is_real(file->f_path.dentry);
+++=======
++ 	od->is_real = !OVL_TYPE_MERGE(type) &&
++ 		      !ovl_test_flag(OVL_WHITEOUTS, inode);
+++>>>>>>> cbec8610ec5a (ovl: set OVL_WHITEOUTS before publishing the upper dir)
+  	od->is_upper = OVL_TYPE_UPPER(type);
+  	file->private_data = od;
+  
+* Unmerged path fs/overlayfs/copy_up.c
+* Unmerged path fs/overlayfs/readdir.c
