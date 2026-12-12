@@ -164,7 +164,7 @@ static __le64 find_timestamp(struct cifs_ses *ses)
 }
 
 static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
-			    const struct nls_table *nls_cp, struct shash_desc *hmacmd5)
+			    struct shash_desc *hmacmd5)
 {
 	int rc = 0;
 	int len;
@@ -174,7 +174,7 @@ static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
 	wchar_t *server;
 
 	/* calculate md4 hash of password */
-	E_md4hash(ses->password, nt_hash, nls_cp);
+	E_md4hash(ses->password, nt_hash, ses->local_nls);
 
 	rc = crypto_shash_setkey(hmacmd5->tfm, nt_hash, CIFS_NTHASH_SIZE);
 	memzero_explicit(nt_hash, sizeof(nt_hash));
@@ -196,7 +196,8 @@ static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
 		return -ENOMEM;
 
 	if (len) {
-		len = cifs_strtoUTF16(user, ses->user_name, len, nls_cp);
+		len = cifs_strtoUTF16(user, ses->user_name, len,
+				      ses->local_nls);
 		UniStrupr(user);
 	} else {
 		*(u16 *)user = 0;
@@ -218,7 +219,7 @@ static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
 			return -ENOMEM;
 
 		len = cifs_strtoUTF16((__le16 *)domain, ses->domainName, len,
-				      nls_cp);
+				      ses->local_nls);
 		rc = crypto_shash_update(hmacmd5, (char *)domain, 2 * len);
 		kfree(domain);
 		if (rc) {
@@ -233,7 +234,8 @@ static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
 		if (server == NULL)
 			return -ENOMEM;
 
-		len = cifs_strtoUTF16((__le16 *)server, ses->ip_addr, len, nls_cp);
+		len = cifs_strtoUTF16((__le16 *)server, ses->ip_addr, len,
+				      ses->local_nls);
 		rc = crypto_shash_update(hmacmd5, (char *)server, 2 * len);
 		kfree(server);
 		if (rc) {
@@ -418,7 +420,7 @@ int setup_ntlmv2_rsp(struct cifs_ses *ses)
 	}
 
 	/* calculate ntlmv2_hash */
-	rc = calc_ntlmv2_hash(ses, ntlmv2_hash, nls_cp, hmacmd5);
+	rc = calc_ntlmv2_hash(ses, ntlmv2_hash, hmacmd5);
 	if (rc) {
 		cifs_dbg(VFS, "Could not get NTLMv2 hash, rc=%d\n", rc);
 		goto unlock;

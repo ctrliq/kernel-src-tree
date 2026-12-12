@@ -589,13 +589,6 @@ int cifs_atomic_open(struct inode *dir, struct dentry *direntry,
 		if (opened && server->ops->close)
 			server->ops->close(xid, tcon, &fid);
 		cifs_del_pending_open(&open);
-		if (S_ISLNK(inode->i_mode) &&
-		    (oflags & (O_NOFOLLOW | __O_REGULAR)) ==
-		    (O_NOFOLLOW | __O_REGULAR) && !(oflags & O_EXCL)) {
-			iput(inode);
-			rc = -ELOOP;
-			goto out;
-		}
 	}
 
 	if (d_in_lookup(direntry)) {
