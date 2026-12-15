@@ -52,7 +52,7 @@ static int ntfs_ioctl_fitrim(struct ntfs_sb_info *sbi, unsigned long arg)
 /*
  * ntfs_fileattr_get - inode_operations::fileattr_get
  */
-int ntfs_fileattr_get(struct dentry *dentry, struct fileattr *fa)
+int ntfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
 {
 	struct inode *inode = d_inode(dentry);
 	struct ntfs_inode *ni = ntfs_i(inode);
@@ -79,7 +79,7 @@ int ntfs_fileattr_get(struct dentry *dentry, struct fileattr *fa)
  * ntfs_fileattr_set - inode_operations::fileattr_set
  */
 int ntfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
-		      struct fileattr *fa)
+		      struct file_kattr *fa)
 {
 	struct inode *inode = d_inode(dentry);
 	struct ntfs_inode *ni = ntfs_i(inode);
