@@ -167,7 +167,7 @@ Summary: The Linux kernel
 #  the --with-release option overrides this setting.)
 %define debugbuildsenabled 1
 %define kernel_major_minor 6.18
-%define kernel_patch 67
+%define kernel_patch 68
 %define buildid .1
 %define specversion %{kernel_major_minor}.%{kernel_patch}
 %define pkgrelease 1%{?buildid}
@@ -4554,8 +4554,11 @@ fi\
 #
 #
 %changelog
-* Sun Dec 06 2026 github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com> - 6.18.67-1.1
--- Rebased changes for Linux 6.18.67 (https://github.com/ctrliq/kernel-src-tree/releases/tag/ciq_kernel-6.18.67-1)
+* Tue Dec 15 2026 github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com> - 6.18.68-1.1
+-- Rebased changes for Linux 6.18.68 (https://github.com/ctrliq/kernel-src-tree/releases/tag/ciq_kernel-6.18.68-1)
+-- spec: only the base devel package provides kernel-devel (Nathan Blackham)
+-- spec: use system bindgen-cli on el9 and drop bundled bindgen source (Brett Mastbergen)
+-- [CIQ] v6.18.67 - updated spec (github-actions[bot])
 -- [CIQ] v6.18.66 - updated spec (github-actions[bot])
 -- [CIQ] v6.18.65 - updated spec (github-actions[bot])
 -- [CIQ] v6.18.64 - updated spec (github-actions[bot])
@@ -4706,7 +4709,7 @@ fi\
 -- github actions: Make Builds on Merge Request Work (Jonathan Maple)
 -- Add initial CIQ config tweaks (Brett Mastbergen)
 -- Add CIQ configs (Brett Mastbergen)
--- Linux 6.18.67 (https://cdn.kernel.org/pub/linux/kernel/v6.x/ChangeLog-6.18.67)
+-- Linux 6.18.68 (https://cdn.kernel.org/pub/linux/kernel/v6.x/ChangeLog-6.18.68)
 
 
 ###
