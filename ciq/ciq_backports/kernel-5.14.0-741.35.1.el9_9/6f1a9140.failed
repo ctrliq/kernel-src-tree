@@ -1,0 +1,295 @@
+net: add xmit recursion limit to tunnel xmit functions
+
+jira KERNEL-2043
+Rebuild_History Non-Buildable kernel-5.14.0-741.35.1.el9_9
+commit-author Weiming Shi <bestswngs@gmail.com>
+commit 6f1a9140ecda3baba3d945b9a6155af4268aafc4
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.35.1.el9_9/6f1a9140.failed
+
+Tunnel xmit functions (iptunnel_xmit, ip6tunnel_xmit) lack their own
+recursion limit. When a bond device in broadcast mode has GRE tap
+interfaces as slaves, and those GRE tunnels route back through the
+bond, multicast/broadcast traffic triggers infinite recursion between
+bond_xmit_broadcast() and ip_tunnel_xmit()/ip6_tnl_xmit(), causing
+kernel stack overflow.
+
+The existing XMIT_RECURSION_LIMIT (8) in the no-qdisc path is not
+sufficient because tunnel recursion involves route lookups and full IP
+output, consuming much more stack per level. Use a lower limit of 4
+(IP_TUNNEL_RECURSION_LIMIT) to prevent overflow.
+
+Add recursion detection using dev_xmit_recursion helpers directly in
+iptunnel_xmit() and ip6tunnel_xmit() to cover all IPv4/IPv6 tunnel
+paths including UDP encapsulated tunnels (VXLAN, Geneve, etc.).
+
+Move dev_xmit_recursion helpers from net/core/dev.h to public header
+include/linux/netdevice.h so they can be used by tunnel code.
+
+ BUG: KASAN: stack-out-of-bounds in blake2s.constprop.0+0xe7/0x160
+ Write of size 32 at addr ffff88810033fed0 by task kworker/0:1/11
+ Workqueue: mld mld_ifc_work
+ Call Trace:
+  <TASK>
+  __build_flow_key.constprop.0 (net/ipv4/route.c:515)
+  ip_rt_update_pmtu (net/ipv4/route.c:1073)
+  iptunnel_xmit (net/ipv4/ip_tunnel_core.c:84)
+  ip_tunnel_xmit (net/ipv4/ip_tunnel.c:847)
+  gre_tap_xmit (net/ipv4/ip_gre.c:779)
+  dev_hard_start_xmit (net/core/dev.c:3887)
+  sch_direct_xmit (net/sched/sch_generic.c:347)
+  __dev_queue_xmit (net/core/dev.c:4802)
+  bond_dev_queue_xmit (drivers/net/bonding/bond_main.c:312)
+  bond_xmit_broadcast (drivers/net/bonding/bond_main.c:5279)
+  bond_start_xmit (drivers/net/bonding/bond_main.c:5530)
+  dev_hard_start_xmit (net/core/dev.c:3887)
+  __dev_queue_xmit (net/core/dev.c:4841)
+  ip_finish_output2 (net/ipv4/ip_output.c:237)
+  ip_output (net/ipv4/ip_output.c:438)
+  iptunnel_xmit (net/ipv4/ip_tunnel_core.c:86)
+  gre_tap_xmit (net/ipv4/ip_gre.c:779)
+  dev_hard_start_xmit (net/core/dev.c:3887)
+  sch_direct_xmit (net/sched/sch_generic.c:347)
+  __dev_queue_xmit (net/core/dev.c:4802)
+  bond_dev_queue_xmit (drivers/net/bonding/bond_main.c:312)
+  bond_xmit_broadcast (drivers/net/bonding/bond_main.c:5279)
+  bond_start_xmit (drivers/net/bonding/bond_main.c:5530)
+  dev_hard_start_xmit (net/core/dev.c:3887)
+  __dev_queue_xmit (net/core/dev.c:4841)
+  ip_finish_output2 (net/ipv4/ip_output.c:237)
+  ip_output (net/ipv4/ip_output.c:438)
+  iptunnel_xmit (net/ipv4/ip_tunnel_core.c:86)
+  ip_tunnel_xmit (net/ipv4/ip_tunnel.c:847)
+  gre_tap_xmit (net/ipv4/ip_gre.c:779)
+  dev_hard_start_xmit (net/core/dev.c:3887)
+  sch_direct_xmit (net/sched/sch_generic.c:347)
+  __dev_queue_xmit (net/core/dev.c:4802)
+  bond_dev_queue_xmit (drivers/net/bonding/bond_main.c:312)
+  bond_xmit_broadcast (drivers/net/bonding/bond_main.c:5279)
+  bond_start_xmit (drivers/net/bonding/bond_main.c:5530)
+  dev_hard_start_xmit (net/core/dev.c:3887)
+  __dev_queue_xmit (net/core/dev.c:4841)
+  mld_sendpack
+  mld_ifc_work
+  process_one_work
+  worker_thread
+  </TASK>
+
+Fixes: 745e20f1b626 ("net: add a recursion limit in xmit path")
+	Reported-by: Xiang Mei <xmei5@asu.edu>
+	Signed-off-by: Weiming Shi <bestswngs@gmail.com>
+Link: https://patch.msgid.link/20260306160133.3852900-2-bestswngs@gmail.com
+	Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+(cherry picked from commit 6f1a9140ecda3baba3d945b9a6155af4268aafc4)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	include/linux/netdevice.h
+#	include/net/ip_tunnels.h
+#	net/core/dev.h
+diff --cc include/linux/netdevice.h
+index 2982b13b430d,ae269a2e7f4d..000000000000
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@@ -3552,30 -3568,23 +3552,45 @@@ struct softnet_data 
+  	call_single_data_t	defer_csd;
+  };
+  
+ +static inline void input_queue_head_incr(struct softnet_data *sd)
+ +{
+ +#ifdef CONFIG_RPS
+ +	sd->input_queue_head++;
+ +#endif
+ +}
+ +
+ +static inline void input_queue_tail_incr_save(struct softnet_data *sd,
+ +					      unsigned int *qtail)
+ +{
+ +#ifdef CONFIG_RPS
+ +	*qtail = ++sd->input_queue_tail;
+ +#endif
+ +}
+ +
+  DECLARE_PER_CPU_ALIGNED(struct softnet_data, softnet_data);
+  
+++<<<<<<< HEAD
+++=======
++ struct page_pool_bh {
++ 	struct page_pool *pool;
++ 	local_lock_t bh_lock;
++ };
++ DECLARE_PER_CPU(struct page_pool_bh, system_page_pool);
++ 
++ #define XMIT_RECURSION_LIMIT	8
++ 
++ #ifndef CONFIG_PREEMPT_RT
+++>>>>>>> 6f1a9140ecda (net: add xmit recursion limit to tunnel xmit functions)
+  static inline int dev_recursion_level(void)
+  {
+  	return this_cpu_read(softnet_data.xmit.recursion);
+  }
+  
+++<<<<<<< HEAD
+ +#define XMIT_RECURSION_LIMIT	8
+ +static inline bool dev_xmit_recursion(void)
+++=======
++ static inline bool dev_xmit_recursion(void)
+  {
+  	return unlikely(__this_cpu_read(softnet_data.xmit.recursion) >
+  			XMIT_RECURSION_LIMIT);
+@@@ -3586,12 -3595,32 +3601,47 @@@ static inline void dev_xmit_recursion_i
+  	__this_cpu_inc(softnet_data.xmit.recursion);
+  }
+  
++ static inline void dev_xmit_recursion_dec(void)
++ {
++ 	__this_cpu_dec(softnet_data.xmit.recursion);
++ }
++ #else
++ static inline int dev_recursion_level(void)
+++>>>>>>> 6f1a9140ecda (net: add xmit recursion limit to tunnel xmit functions)
++ {
+ -	return current->net_xmit.recursion;
+++	return unlikely(__this_cpu_read(softnet_data.xmit.recursion) >
+++			XMIT_RECURSION_LIMIT);
++ }
++ 
+++<<<<<<< HEAD
+++static inline void dev_xmit_recursion_inc(void)
+++{
+++	__this_cpu_inc(softnet_data.xmit.recursion);
+++}
+++=======
++ static inline bool dev_xmit_recursion(void)
++ {
++ 	return unlikely(current->net_xmit.recursion > XMIT_RECURSION_LIMIT);
++ }
++ 
++ static inline void dev_xmit_recursion_inc(void)
++ {
++ 	current->net_xmit.recursion++;
++ }
++ 
++ static inline void dev_xmit_recursion_dec(void)
++ {
++ 	current->net_xmit.recursion--;
++ }
++ #endif
+++>>>>>>> 6f1a9140ecda (net: add xmit recursion limit to tunnel xmit functions)
+++
+ +static inline void dev_xmit_recursion_dec(void)
+ +{
+ +	__this_cpu_dec(softnet_data.xmit.recursion);
+ +}
+  
+ +void kick_defer_list_purge(struct softnet_data *sd, unsigned int cpu);
+  void __netif_schedule(struct Qdisc *q);
+  void netif_schedule_queue(struct netdev_queue *txq);
+  
+diff --cc include/net/ip_tunnels.h
+index ae1afddb6593,80662f812080..000000000000
+--- a/include/net/ip_tunnels.h
++++ b/include/net/ip_tunnels.h
+@@@ -24,7 -27,12 +24,16 @@@
+  #include <net/ip6_route.h>
+  #endif
+  
+++<<<<<<< HEAD
+ +#include <linux/rh_kabi.h>
+++=======
++ /* Recursion limit for tunnel xmit to detect routing loops.
++  * Unlike XMIT_RECURSION_LIMIT (8) used in the no-qdisc path, tunnel
++  * recursion involves route lookups and full IP output, consuming much
++  * more stack per level, so a lower limit is needed.
++  */
++ #define IP_TUNNEL_RECURSION_LIMIT	4
+++>>>>>>> 6f1a9140ecda (net: add xmit recursion limit to tunnel xmit functions)
+  
+  /* Keep error state on tunnel for 30 sec */
+  #define IPTUNNEL_ERR_TIMEO	(30*HZ)
+diff --cc net/core/dev.h
+index 79853881efaa,781619e76b3e..000000000000
+--- a/net/core/dev.h
++++ b/net/core/dev.h
+@@@ -291,4 -364,13 +291,16 @@@ static inline void napi_assert_will_not
+  	WARN_ON(READ_ONCE(napi->list_owner) != -1);
+  }
+  
+++<<<<<<< HEAD
+++=======
++ void kick_defer_list_purge(unsigned int cpu);
++ 
++ int dev_set_hwtstamp_phylib(struct net_device *dev,
++ 			    struct kernel_hwtstamp_config *cfg,
++ 			    struct netlink_ext_ack *extack);
++ int dev_get_hwtstamp_phylib(struct net_device *dev,
++ 			    struct kernel_hwtstamp_config *cfg);
++ int net_hwtstamp_validate(const struct kernel_hwtstamp_config *cfg);
++ 
+++>>>>>>> 6f1a9140ecda (net: add xmit recursion limit to tunnel xmit functions)
+  #endif
+* Unmerged path include/linux/netdevice.h
+diff --git a/include/net/ip6_tunnel.h b/include/net/ip6_tunnel.h
+index 399592405c72..dfdb4dba5be8 100644
+--- a/include/net/ip6_tunnel.h
++++ b/include/net/ip6_tunnel.h
+@@ -156,6 +156,16 @@ static inline void ip6tunnel_xmit(struct sock *sk, struct sk_buff *skb,
+ {
+ 	int pkt_len, err;
+ 
++	if (dev_recursion_level() > IP_TUNNEL_RECURSION_LIMIT) {
++		net_crit_ratelimited("Dead loop on virtual device %s, fix it urgently!\n",
++				     dev->name);
++		DEV_STATS_INC(dev, tx_errors);
++		kfree_skb(skb);
++		return;
++	}
++
++	dev_xmit_recursion_inc();
++
+ 	memset(skb->cb, 0, sizeof(struct inet6_skb_parm));
+ 	pkt_len = skb->len - skb_inner_network_offset(skb);
+ 	err = ip6_local_out(dev_net(skb_dst(skb)->dev), sk, skb);
+@@ -165,6 +175,8 @@ static inline void ip6tunnel_xmit(struct sock *sk, struct sk_buff *skb,
+ 			pkt_len = -1;
+ 		iptunnel_xmit_stats(dev, pkt_len);
+ 	}
++
++	dev_xmit_recursion_dec();
+ }
+ #endif
+ #endif
+* Unmerged path include/net/ip_tunnels.h
+* Unmerged path net/core/dev.h
+diff --git a/net/ipv4/ip_tunnel_core.c b/net/ipv4/ip_tunnel_core.c
+index 8f485ee460d3..db973ef08d9c 100644
+--- a/net/ipv4/ip_tunnel_core.c
++++ b/net/ipv4/ip_tunnel_core.c
+@@ -57,6 +57,17 @@ void iptunnel_xmit(struct sock *sk, struct rtable *rt, struct sk_buff *skb,
+ 	struct iphdr *iph;
+ 	int err;
+ 
++	if (dev_recursion_level() > IP_TUNNEL_RECURSION_LIMIT) {
++		net_crit_ratelimited("Dead loop on virtual device %s, fix it urgently!\n",
++				     dev->name);
++		DEV_STATS_INC(dev, tx_errors);
++		ip_rt_put(rt);
++		kfree_skb(skb);
++		return;
++	}
++
++	dev_xmit_recursion_inc();
++
+ 	skb_scrub_packet(skb, xnet);
+ 
+ 	skb_clear_hash_if_not_l4(skb);
+@@ -86,6 +97,8 @@ void iptunnel_xmit(struct sock *sk, struct rtable *rt, struct sk_buff *skb,
+ 			pkt_len = 0;
+ 		iptunnel_xmit_stats(dev, pkt_len);
+ 	}
++
++	dev_xmit_recursion_dec();
+ }
+ EXPORT_SYMBOL_GPL(iptunnel_xmit);
+ 
