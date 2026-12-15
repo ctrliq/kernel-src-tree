@@ -1,0 +1,534 @@
+net: mana: Add support to process throttled EQEs
+
+jira KERNEL-2043
+cve CVE-2026-139795
+Rebuild_History Non-Buildable kernel-5.14.0-741.35.1.el9_9
+commit-author Sahil Chandna <sahilchandna@linux.microsoft.com>
+commit 684603842b78f75835d21fdf5c19ae717ed8eb1a
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.35.1.el9_9/68460384.failed
+
+When an event queue nears full, the hardware coalesces the per-CQ
+GDMA_EQE_COMPLETION notifications into a single throttle EQE (type 4)
+that carries no cq_id. The driver does not handle this event type, so
+it falls through to the default case and is dropped. Any CQ whose
+completion notification was replaced by the throttle EQE can remain
+unserviced, causing its queue to stall.
+
+This was observed internally as a TX stall:
+
+  ens1: NETDEV WATCHDOG: CPU: 45: transmit queue 1 timed out 15133 ms
+  mana 7870:00:00.0: HWC: Request timed out: 60000 ms
+  mana 7870:00:00.0: Gf stats wk handler: gf stats query timed out.
+  ens1: NETDEV WATCHDOG: CPU: 20: transmit queue 0 timed out 15859 ms
+  ens1: NETDEV WATCHDOG: CPU: 15: transmit queue 0 timed out 31731 ms
+  ens1: NETDEV WATCHDOG: CPU: 21: transmit queue 0 timed out 47603 ms
+  ens1: NETDEV WATCHDOG: CPU: 42: transmit queue 0 timed out 62451 ms
+
+Handle the throttle EQE:
+
+- Record up to two child CQs per EQ when a CQ is created with a parent
+  EQ. A mana_en EQ serves one TX CQ and one RX CQ, and the HWC EQ
+  serves the HWC CQ.
+- On a throttle EQE, call the callback of each child CQ that is still
+  in cq_table[].
+- Before a child CQ is freed, unlink it from its parent EQ and from
+  cq_table[] in mana_gd_detach_cq(), then wait for an RCU
+  grace period, because mana_gd_intr() reads both under
+  rcu_read_lock(). mana_destroy_txq() and mana_destroy_rxq() detach
+  the CQ before deleting its NAPI, so the synchronize_net() that NAPI
+  deletion already needs also covers the CQ. mana_hwc_destroy_channel()
+  detaches the HWC CQ and waits for a grace period before freeing the
+  HWC queues.
+- Advertise the capability bit for throttled EQE.
+- Add a throttle eqe counter per queue.
+
+Fixes: ca9c54d2d6a5 ("net: mana: Add a driver for Microsoft Azure Network Adapter (MANA)")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Sahil Chandna <sahilchandna@linux.microsoft.com>
+Link: https://patch.msgid.link/20261028084020.2051254-1-sahilchandna@linux.microsoft.com
+	Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+(cherry picked from commit 684603842b78f75835d21fdf5c19ae717ed8eb1a)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/net/ethernet/microsoft/mana/hw_channel.c
+#	drivers/net/ethernet/microsoft/mana/mana_en.c
+#	drivers/net/ethernet/microsoft/mana/mana_ethtool.c
+#	include/net/mana/gdma.h
+diff --cc drivers/net/ethernet/microsoft/mana/hw_channel.c
+index 54839bd84745,fb9f38f65911..000000000000
+--- a/drivers/net/ethernet/microsoft/mana/hw_channel.c
++++ b/drivers/net/ethernet/microsoft/mana/hw_channel.c
+@@@ -820,11 -820,13 +820,18 @@@ void mana_hwc_destroy_channel(struct gd
+  	 */
+  	if (gc->max_num_cqs > 0) {
+  		mana_smc_teardown_hwc(&gc->shm_channel, false);
+- 		gc->max_num_cqs = 0;
++ 		WRITE_ONCE(gc->max_num_cqs, 0);
+  	}
+  
+++<<<<<<< HEAD
+ +	kfree(hwc->caller_ctx);
+ +	hwc->caller_ctx = NULL;
+++=======
++ 	if (hwc->cq)
++ 		mana_gd_detach_cq(gc, hwc->cq->gdma_cq);
++ 
++ 	synchronize_rcu();
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  
+  	if (hwc->txq)
+  		mana_hwc_destroy_wq(hwc, hwc->txq);
+diff --cc drivers/net/ethernet/microsoft/mana/mana_en.c
+index d8931879f987,e6d494df22e4..000000000000
+--- a/drivers/net/ethernet/microsoft/mana/mana_en.c
++++ b/drivers/net/ethernet/microsoft/mana/mana_en.c
+@@@ -2055,22 -2711,46 +2056,50 @@@ static void mana_destroy_txq(struct man
+  		return;
+  
+  	for (i = 0; i < apc->num_queues; i++) {
+ -		if (!apc->tx_qp[i])
+ -			continue;
+ -
+ -		debugfs_remove_recursive(apc->tx_qp[i]->mana_tx_debugfs);
+ -		apc->tx_qp[i]->mana_tx_debugfs = NULL;
+ +		debugfs_remove_recursive(apc->tx_qp[i].mana_tx_debugfs);
+ +		apc->tx_qp[i].mana_tx_debugfs = NULL;
+  
+ -		napi = &apc->tx_qp[i]->tx_cq.napi;
+ -		if (apc->tx_qp[i]->txq.napi_initialized) {
+ +		napi = &apc->tx_qp[i].tx_cq.napi;
+ +		if (apc->tx_qp[i].txq.napi_initialized) {
+  			napi_synchronize(napi);
+++<<<<<<< HEAD
+ +			napi_disable(napi);
+ +			netif_napi_del(napi);
+ +			apc->tx_qp[i].txq.napi_initialized = false;
+++=======
++ 			napi_disable_locked(napi);
++ 			cancel_work_sync(&apc->tx_qp[i]->tx_cq.dim.work);
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  		}
+ +		if (apc->tx_qp[i].tx_object != INVALID_MANA_HANDLE)
+ +			mana_destroy_wq_obj(apc, GDMA_SQ, apc->tx_qp[i].tx_object);
+  
+ -		/* Forget the SKBs freed without being completed after a drain
+ -		 * timeout, now that NAPI can't complete any. Doing it here also
+ -		 * covers the queues that a lower channel count won't recreate,
+ -		 * which could otherwise stay stopped.
+ -		 */
+ -		netdev_tx_reset_queue(apc->tx_qp[i]->txq.net_txq);
+ +		mana_deinit_cq(apc, &apc->tx_qp[i].tx_cq);
+  
+++<<<<<<< HEAD
+ +		mana_deinit_txq(apc, &apc->tx_qp[i].txq);
+++=======
++ 		if (apc->tx_qp[i]->tx_object != INVALID_MANA_HANDLE)
++ 			mana_destroy_wq_obj(apc, GDMA_SQ, apc->tx_qp[i]->tx_object);
++ 
++ 		if (apc->tx_qp[i]->txq.napi_initialized) {
++ 			/* Detach the CQ only after the WQ object is destroyed,
++ 			 * so a completion EQE that arrives before then still
++ 			 * finds the CQ in cq_table[] rather than hitting the
++ 			 * WARN in mana_gd_process_eqe(). One grace period then
++ 			 * covers both mana_gd_intr() and NAPI users.
++ 			 */
++ 			mana_gd_detach_cq(gc, apc->tx_qp[i]->tx_cq.gdma_cq);
++ 			netif_napi_del_locked(napi);
++ 			apc->tx_qp[i]->txq.napi_initialized = false;
++ 		}
++ 
++ 		mana_deinit_cq(apc, &apc->tx_qp[i]->tx_cq);
++ 
++ 		mana_deinit_txq(apc, &apc->tx_qp[i]->txq);
++ 
++ 		kvfree(apc->tx_qp[i]);
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  	}
+  
+  	kfree(apc->tx_qp);
+@@@ -2252,11 -2950,12 +2281,17 @@@ static void mana_destroy_rxq(struct man
+  	if (napi_initialized) {
+  		napi_synchronize(napi);
+  
+++<<<<<<< HEAD
+ +		napi_disable(napi);
+++=======
++ 		napi_disable_locked(napi);
++ 		cancel_work_sync(&rxq->rx_cq.dim.work);
++ 	}
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  
+ -	if (xdp_rxq_info_is_reg(&rxq->xdp_rxq))
+ -		xdp_rxq_info_unreg(&rxq->xdp_rxq);
+ +		netif_napi_del(napi);
+ +	}
+ +	xdp_rxq_info_unreg(&rxq->xdp_rxq);
+  
+  	if (rxq->rxobj != INVALID_MANA_HANDLE)
+  		mana_destroy_wq_obj(apc, GDMA_RQ, rxq->rxobj);
+diff --cc drivers/net/ethernet/microsoft/mana/mana_ethtool.c
+index fd6c6c272a15,a91eb12badca..000000000000
+--- a/drivers/net/ethernet/microsoft/mana/mana_ethtool.c
++++ b/drivers/net/ethernet/microsoft/mana/mana_ethtool.c
+@@@ -140,11 -142,74 +140,81 @@@ static int mana_get_sset_count(struct n
+  	struct mana_port_context *apc = netdev_priv(ndev);
+  	unsigned int num_queues = apc->num_queues;
+  
+++<<<<<<< HEAD
+ +	if (stringset != ETH_SS_STATS)
+++=======
++ 	switch (stringset) {
++ 	case ETH_SS_STATS:
++ 		return ARRAY_SIZE(mana_eth_stats) +
++ 		       ARRAY_SIZE(mana_phy_stats) +
++ 		       ARRAY_SIZE(mana_hc_stats)  +
++ 		       num_queues * (MANA_STATS_RX_COUNT + MANA_STATS_TX_COUNT +
++ 				       MANA_STATS_EQ_COUNT);
++ 
++ 	case ETH_SS_PRIV_FLAGS:
++ 		return MANA_PRIV_FLAG_MAX;
++ 
++ 	default:
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  		return -EINVAL;
+ -	}
+ -}
+  
+++<<<<<<< HEAD
+ +	return ARRAY_SIZE(mana_eth_stats) + ARRAY_SIZE(mana_phy_stats) + ARRAY_SIZE(mana_hc_stats) +
+ +			num_queues * (MANA_STATS_RX_COUNT + MANA_STATS_TX_COUNT);
+++=======
++ static void mana_get_strings_stats(struct mana_port_context *apc, u8 **data)
++ {
++ 	unsigned int num_queues = apc->num_queues;
++ 	int i, j;
++ 
++ 	for (i = 0; i < ARRAY_SIZE(mana_eth_stats); i++)
++ 		ethtool_puts(data, mana_eth_stats[i].name);
++ 
++ 	for (i = 0; i < ARRAY_SIZE(mana_hc_stats); i++)
++ 		ethtool_puts(data, mana_hc_stats[i].name);
++ 
++ 	for (i = 0; i < ARRAY_SIZE(mana_phy_stats); i++)
++ 		ethtool_puts(data, mana_phy_stats[i].name);
++ 
++ 	for (i = 0; i < num_queues; i++) {
++ 		ethtool_sprintf(data, "rx_%d_packets", i);
++ 		ethtool_sprintf(data, "rx_%d_bytes", i);
++ 		ethtool_sprintf(data, "rx_%d_xdp_drop", i);
++ 		ethtool_sprintf(data, "rx_%d_xdp_tx", i);
++ 		ethtool_sprintf(data, "rx_%d_xdp_redirect", i);
++ 		ethtool_sprintf(data, "rx_%d_pkt_len0_err", i);
++ 		for (j = 0; j < MANA_CQE_COAL_PKTS_8 - 1; j++)
++ 			ethtool_sprintf(data,
++ 					"rx_%d_coalesced_cqe_%d",
++ 					i,
++ 					j + 2);
++ 	}
++ 
++ 	for (i = 0; i < num_queues; i++) {
++ 		ethtool_sprintf(data, "tx_%d_packets", i);
++ 		ethtool_sprintf(data, "tx_%d_bytes", i);
++ 		ethtool_sprintf(data, "tx_%d_xdp_xmit", i);
++ 		ethtool_sprintf(data, "tx_%d_tso_packets", i);
++ 		ethtool_sprintf(data, "tx_%d_tso_bytes", i);
++ 		ethtool_sprintf(data, "tx_%d_tso_inner_packets", i);
++ 		ethtool_sprintf(data, "tx_%d_tso_inner_bytes", i);
++ 		ethtool_sprintf(data, "tx_%d_long_pkt_fmt", i);
++ 		ethtool_sprintf(data, "tx_%d_short_pkt_fmt", i);
++ 		ethtool_sprintf(data, "tx_%d_csum_partial", i);
++ 		ethtool_sprintf(data, "tx_%d_mana_map_err", i);
++ 	}
++ 
++ 	for (i = 0; i < num_queues; i++)
++ 		ethtool_sprintf(data, "eq_%d_throttle_events", i);
++ }
++ 
++ static void mana_get_strings_priv_flags(u8 **data)
++ {
++ 	int i;
++ 
++ 	for (i = 0; i < MANA_PRIV_FLAG_MAX; i++)
++ 		ethtool_puts(data, mana_priv_flags[i]);
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  }
+  
+  static void mana_get_strings(struct net_device *ndev, u32 stringset, u8 *data)
+@@@ -211,7 -255,8 +282,12 @@@ static void mana_get_ethtool_stats(stru
+  	u64 short_pkt_fmt;
+  	u64 csum_partial;
+  	u64 mana_map_err;
+++<<<<<<< HEAD
+ +	int q, i = 0;
+++=======
++ 	int q, i = 0, j;
++ 	u64 throttled;
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  
+  	if (!apc->port_is_up)
+  		return;
+@@@ -280,10 -331,20 +356,21 @@@
+  		data[i++] = csum_partial;
+  		data[i++] = mana_map_err;
+  	}
++ 
++ 	for (q = 0; q < num_queues; q++) {
++ 		eq_stats = &apc->eqs[q].eq->eq.stats;
++ 
++ 		do {
++ 			start = u64_stats_fetch_begin(&eq_stats->syncp);
++ 			throttled = u64_stats_read(&eq_stats->throttle_count);
++ 		} while (u64_stats_fetch_retry(&eq_stats->syncp, start));
++ 
++ 		data[i++] = throttled;
++ 	}
+  }
+  
+ -static u32 mana_get_rx_ring_count(struct net_device *ndev)
+ +static int mana_get_rxnfc(struct net_device *ndev, struct ethtool_rxnfc *cmd,
+ +			  u32 *rules)
+  {
+  	struct mana_port_context *apc = netdev_priv(ndev);
+  
+diff --cc include/net/mana/gdma.h
+index eaa27483f99b,29d152e18596..000000000000
+--- a/include/net/mana/gdma.h
++++ b/include/net/mana/gdma.h
+@@@ -334,8 -375,13 +341,12 @@@ struct gdma_queue 
+  			void *context;
+  
+  			unsigned int msix_index;
+ -			unsigned int irq;
+  
+  			u32 log2_throttle_limit;
++ 
++ 			struct gdma_eq_stats stats;
++ 
++ 			struct gdma_queue __rcu *child_cq[GDMA_EQ_MAX_CHILD_CQ];
+  		} eq;
+  
+  		struct {
+@@@ -471,6 -600,20 +482,23 @@@ int mana_gd_poll_cq(struct gdma_queue *
+  
+  void mana_gd_ring_cq(struct gdma_queue *cq, u8 arm_bit);
+  
+++<<<<<<< HEAD
+++=======
++ ssize_t mana_gd_read_ring(struct gdma_queue *q, char __user *buf,
++ 			  size_t count, loff_t *pos);
++ 
++ int mana_schedule_serv_work(struct gdma_context *gc, enum gdma_eqe_type type);
++ 
++ int mana_gd_alloc_service_wq(struct gdma_context *gc);
++ 
++ void mana_gd_free_service_wq(struct gdma_context *gc);
++ 
++ void mana_gd_ring_dim(struct gdma_queue *cq, u32 mod_usec, bool mod_usec_vld,
++ 		      u32 mod_comps, bool mod_comps_vld);
++ 
++ bool mana_gd_detach_cq(struct gdma_context *gc, struct gdma_queue *queue);
++ 
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  struct gdma_wqe {
+  	u32 reserved	:24;
+  	u32 last_vbytes	:8;
+@@@ -609,6 -764,30 +637,33 @@@ enum 
+  /* Driver can handle hardware recovery events during probe */
+  #define GDMA_DRV_CAP_FLAG_1_PROBE_RECOVERY BIT(22)
+  
+++<<<<<<< HEAD
+++=======
++ /* Driver supports self recovery on Hardware Channel timeouts */
++ #define GDMA_DRV_CAP_FLAG_1_HWC_TIMEOUT_RECOVERY BIT(25)
++ 
++ /* Driver supports dynamic interrupt moderation - DIM */
++ #define GDMA_DRV_CAP_FLAG_1_DYN_INTERRUPT_MODERATION BIT(28)
++ 
++ /* Driver supports non-contiguous queue buffers */
++ #define GDMA_DRV_CAP_FLAG_1_NON_CONTIGUOUS_BUFFERS BIT(30)
++ 
++ /* Driver supports handling throttled EQEs */
++ #define GDMA_DRV_CAP_FLAG_1_THROTTLED_EVENT_QUEUE BIT_ULL(32)
++ 
++ /* Capabilities in the PCI-only group below rely on dynamic MSI-X allocation
++  * and on the servicing and reset paths reached through
++  * mana_schedule_serv_work(). Transports that provide neither leave
++  * gdma_bus_ops.drv_cap_flags1 unset so the group is not advertised.
++  */
++ #define GDMA_DRV_CAP_FLAGS1_PCI \
++ 	(GDMA_DRV_CAP_FLAG_1_DYNAMIC_IRQ_ALLOC_SUPPORT | \
++ 	 GDMA_DRV_CAP_FLAG_1_SELF_RESET_ON_EQE | \
++ 	 GDMA_DRV_CAP_FLAG_1_HANDLE_RECONFIG_EQE | \
++ 	 GDMA_DRV_CAP_FLAG_1_PROBE_RECOVERY | \
++ 	 GDMA_DRV_CAP_FLAG_1_HWC_TIMEOUT_RECOVERY)
++ 
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  #define GDMA_DRV_CAP_FLAGS1 \
+  	(GDMA_DRV_CAP_FLAG_1_EQ_SHARING_MULTI_VPORT | \
+  	 GDMA_DRV_CAP_FLAG_1_NAPI_WKDONE_FIX | \
+@@@ -621,7 -797,11 +676,15 @@@
+  	 GDMA_DRV_CAP_FLAG_1_HW_VPORT_LINK_AWARE | \
+  	 GDMA_DRV_CAP_FLAG_1_PERIODIC_STATS_QUERY | \
+  	 GDMA_DRV_CAP_FLAG_1_SKB_LINEARIZE | \
+++<<<<<<< HEAD
+ +	 GDMA_DRV_CAP_FLAG_1_PROBE_RECOVERY)
+++=======
++ 	 GDMA_DRV_CAP_FLAG_1_HANDLE_STALL_SQ_RECOVERY | \
++ 	 GDMA_DRV_CAP_FLAG_1_EQ_MSI_UNSHARE_MULTI_VPORT | \
++ 	 GDMA_DRV_CAP_FLAG_1_DYN_INTERRUPT_MODERATION | \
++ 	 GDMA_DRV_CAP_FLAG_1_NON_CONTIGUOUS_BUFFERS | \
++ 	 GDMA_DRV_CAP_FLAG_1_THROTTLED_EVENT_QUEUE)
+++>>>>>>> 684603842b78 (net: mana: Add support to process throttled EQEs)
+  
+  #define GDMA_DRV_CAP_FLAGS2 0
+  
+diff --git a/drivers/net/ethernet/microsoft/mana/gdma_main.c b/drivers/net/ethernet/microsoft/mana/gdma_main.c
+index 2e72838afb77..26f08bf8e62d 100644
+--- a/drivers/net/ethernet/microsoft/mana/gdma_main.c
++++ b/drivers/net/ethernet/microsoft/mana/gdma_main.c
+@@ -559,6 +559,27 @@ static void mana_serv_func(struct work_struct *w)
+ 	module_put(THIS_MODULE);
+ }
+ 
++static void mana_gd_schedule_eq_cqs(struct gdma_queue *eq)
++{
++	struct gdma_context *gc = eq->gdma_dev->gdma_context;
++	struct gdma_queue *cq;
++	u8 i;
++
++	for (i = 0; i < GDMA_EQ_MAX_CHILD_CQ; i++) {
++		cq = rcu_dereference(eq->eq.child_cq[i]);
++
++		if (!cq)
++			continue;
++
++		if (cq->id >= READ_ONCE(gc->max_num_cqs) ||
++		    !gc->cq_table || gc->cq_table[cq->id] != cq)
++			continue;
++
++		if (cq->cq.callback)
++			cq->cq.callback(cq->cq.context, cq);
++	}
++}
++
+ static void mana_gd_process_eqe(struct gdma_queue *eq)
+ {
+ 	u32 head = eq->head % (eq->queue_size / GDMA_EQE_SIZE);
+@@ -591,6 +612,14 @@ static void mana_gd_process_eqe(struct gdma_queue *eq)
+ 
+ 		break;
+ 
++	case GDMA_EQE_THROTTLE:
++		u64_stats_update_begin(&eq->eq.stats.syncp);
++		u64_stats_inc(&eq->eq.stats.throttle_count);
++		u64_stats_update_end(&eq->eq.stats.syncp);
++
++		mana_gd_schedule_eq_cqs(eq);
++		break;
++
+ 	case GDMA_EQE_TEST_EVENT:
+ 		gc->test_event_eq_id = eq->id;
+ 		complete(&gc->eq_test_event);
+@@ -854,6 +883,8 @@ static int mana_gd_create_eq(struct gdma_dev *gd,
+ 	queue->eq.msix_index = INVALID_PCI_MSIX_INDEX;
+ 	queue->id = INVALID_QUEUE_ID;
+ 
++	u64_stats_init(&queue->eq.stats.syncp);
++
+ 	log2_num_entries = ilog2(queue->queue_size / GDMA_EQE_SIZE);
+ 
+ 	if (spec->eq.log2_throttle_limit > log2_num_entries) {
+@@ -894,25 +925,66 @@ static void mana_gd_create_cq(const struct gdma_queue_spec *spec,
+ 			      struct gdma_queue *queue)
+ {
+ 	u32 log2_num_entries = ilog2(spec->queue_size / GDMA_CQE_SIZE);
++	struct gdma_queue *parent;
++	u8 i;
+ 
+ 	queue->head |= INITIALIZED_OWNER_BIT(log2_num_entries);
+-	queue->cq.parent = spec->cq.parent_eq;
++	parent = spec->cq.parent_eq;
++	queue->cq.parent = parent;
+ 	queue->cq.context = spec->cq.context;
+ 	queue->cq.callback = spec->cq.callback;
++
++	if (!parent)
++		return;
++
++	/* For throttled EQE store the child CQ */
++	for (i = 0; i < GDMA_EQ_MAX_CHILD_CQ; i++) {
++		if (!rcu_access_pointer(parent->eq.child_cq[i])) {
++			rcu_assign_pointer(parent->eq.child_cq[i], queue);
++			return;
++		}
++	}
++
++	WARN_ONCE(1, "mana: EQ %u has no free child CQ slot\n", parent->id);
+ }
+ 
+-static void mana_gd_destroy_cq(struct gdma_context *gc,
+-			       struct gdma_queue *queue)
++/* Unlink queue from its parent EQ's child_cq[] and from gc->cq_table[].
++ *
++ * Return: true if queue was in the parent EQ's child_cq[]. In that case the
++ * caller must wait for an RCU grace period before freeing queue, because
++ * mana_gd_intr() may still be handling a throttle EQE for it.
++ */
++bool mana_gd_detach_cq(struct gdma_context *gc, struct gdma_queue *queue)
+ {
++	struct gdma_queue *eq = queue->cq.parent;
++	bool attached = false;
+ 	u32 id = queue->id;
++	u8 i;
+ 
+-	if (id >= gc->max_num_cqs)
+-		return;
++	if (eq) {
++		for (i = 0; i < GDMA_EQ_MAX_CHILD_CQ; i++) {
++			if (rcu_access_pointer(eq->eq.child_cq[i]) == queue) {
++				RCU_INIT_POINTER(eq->eq.child_cq[i], NULL);
++				attached = true;
++			}
++		}
++	}
+ 
+-	if (!gc->cq_table[id])
+-		return;
++	/* Check if CQ might have been detached already, only clear if
++	 * it still points to same queue .
++	 */
++	if (id < gc->max_num_cqs && READ_ONCE(gc->cq_table[id]) == queue)
++		WRITE_ONCE(gc->cq_table[id], NULL);
+ 
+-	gc->cq_table[id] = NULL;
++	return attached;
++}
++
++static void mana_gd_destroy_cq(struct gdma_context *gc,
++			       struct gdma_queue *queue)
++{
++	/* Wait for irq reader holding the cq */
++	if (mana_gd_detach_cq(gc, queue))
++		synchronize_net();
+ }
+ 
+ int mana_gd_create_hwc_queue(struct gdma_dev *gd,
+* Unmerged path drivers/net/ethernet/microsoft/mana/hw_channel.c
+* Unmerged path drivers/net/ethernet/microsoft/mana/mana_en.c
+* Unmerged path drivers/net/ethernet/microsoft/mana/mana_ethtool.c
+* Unmerged path include/net/mana/gdma.h
+diff --git a/include/net/mana/mana.h b/include/net/mana/mana.h
+index 28afd2a3d8f4..f1055e9fbdcb 100644
+--- a/include/net/mana/mana.h
++++ b/include/net/mana/mana.h
+@@ -61,6 +61,7 @@ enum TRI_STATE {
+ /* Update this count whenever the respective structures are changed */
+ #define MANA_STATS_RX_COUNT 5
+ #define MANA_STATS_TX_COUNT 11
++#define MANA_STATS_EQ_COUNT 1
+ 
+ #define MANA_RX_FRAG_ALIGNMENT 64
+ 
