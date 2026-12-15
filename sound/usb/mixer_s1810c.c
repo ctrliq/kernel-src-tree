@@ -474,6 +474,10 @@ snd_s1810c_switch_get(struct snd_kcontrol *kctl,
 	u32 state = 0;
 	int ret;
 
+	CLASS(snd_usb_lock, pm)(mixer->chip);
+	if (pm.err < 0)
+		return -EIO;
+
 	guard(mutex)(&private->data_mutex);
 	ret = snd_s1810c_get_switch_state(mixer, kctl, &state);
 	if (ret < 0)
@@ -503,6 +507,10 @@ snd_s1810c_switch_set(struct snd_kcontrol *kctl,
 	u32 curval = 0;
 	u32 newval = 0;
 	int ret = 0;
+
+	CLASS(snd_usb_lock, pm)(mixer->chip);
+	if (pm.err < 0)
+		return -EIO;
 
 	guard(mutex)(&private->data_mutex);
 	ret = snd_s1810c_get_switch_state(mixer, kctl, &curval);
@@ -535,7 +543,7 @@ snd_s1810c_switch_init(struct usb_mixer_interface *mixer,
 	struct snd_kcontrol *kctl;
 	struct usb_mixer_elem_info *elem;
 
-	elem = kzalloc(sizeof(struct usb_mixer_elem_info), GFP_KERNEL);
+	elem = kzalloc_obj(struct usb_mixer_elem_info);
 	if (!elem)
 		return -ENOMEM;
 
@@ -646,7 +654,7 @@ int snd_sc1810_init_mixer(struct usb_mixer_interface *mixer)
 	if (ret < 0)
 		return ret;
 
-	private = kzalloc(sizeof(struct s1810_mixer_state), GFP_KERNEL);
+	private = kzalloc_obj(struct s1810_mixer_state);
 	if (!private)
 		return -ENOMEM;
 

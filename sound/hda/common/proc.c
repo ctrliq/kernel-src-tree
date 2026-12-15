@@ -624,7 +624,7 @@ static void print_conn_list(struct snd_info_buffer *buffer,
 	/* Get Cache connections info */
 	cache_len = snd_hda_get_conn_list(codec, nid, &list);
 	if (cache_len >= 0 && (cache_len != conn_len ||
-			      memcmp(list, conn, conn_len) != 0)) {
+			      memcmp(list, conn, conn_len * sizeof(*conn)) != 0)) {
 		snd_iprintf(buffer, "  In-driver Connection: %d\n", cache_len);
 		if (cache_len > 0) {
 			snd_iprintf(buffer, "    ");
@@ -726,7 +726,7 @@ static void print_dpmst_connections(struct snd_info_buffer *buffer, struct hda_c
 	if (conn_len <= 0)
 		return;
 
-	conn = kmalloc_array(conn_len, sizeof(hda_nid_t), GFP_KERNEL);
+	conn = kmalloc_objs(hda_nid_t, conn_len);
 	if (!conn)
 		return;
 
@@ -882,9 +882,8 @@ static void print_codec_info(struct snd_info_entry *entry,
 		if (wid_caps & AC_WCAP_CONN_LIST) {
 			conn_len = snd_hda_get_num_raw_conns(codec, nid);
 			if (conn_len > 0) {
-				conn = kmalloc_array(conn_len,
-						     sizeof(hda_nid_t),
-						     GFP_KERNEL);
+				conn = kmalloc_objs(hda_nid_t, conn_len,
+						    GFP_KERNEL);
 				if (!conn)
 					return;
 				if (snd_hda_get_raw_connections(codec, nid, conn,

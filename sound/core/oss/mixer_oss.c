@@ -30,9 +30,7 @@ static int snd_mixer_oss_open(struct inode *inode, struct file *file)
 	struct snd_mixer_oss_file *fmixer;
 	int err;
 
-	err = nonseekable_open(inode, file);
-	if (err < 0)
-		return err;
+	nonseekable_open(inode, file);
 
 	card = snd_lookup_oss_minor_data(iminor(inode),
 					 SNDRV_OSS_DEVICE_TYPE_MIXER);
@@ -47,7 +45,7 @@ static int snd_mixer_oss_open(struct inode *inode, struct file *file)
 		snd_card_unref(card);
 		return err;
 	}
-	fmixer = kzalloc(sizeof(*fmixer), GFP_KERNEL);
+	fmixer = kzalloc_obj(*fmixer);
 	if (fmixer == NULL) {
 		snd_card_file_remove(card, file);
 		snd_card_unref(card);
@@ -60,7 +58,7 @@ static int snd_mixer_oss_open(struct inode *inode, struct file *file)
 		kfree(fmixer);
 		snd_card_file_remove(card, file);
 		snd_card_unref(card);
-		return -EFAULT;
+		return -ENODEV;
 	}
 	snd_card_unref(card);
 	return 0;
@@ -407,14 +405,13 @@ static long snd_mixer_oss_ioctl_compat(struct file *file, unsigned int cmd,
  *  REGISTRATION PART
  */
 
-static const struct file_operations snd_mixer_oss_f_ops =
-{
-	.owner =	THIS_MODULE,
-	.open =		snd_mixer_oss_open,
-	.release =	snd_mixer_oss_release,
-	.llseek =	no_llseek,
-	.unlocked_ioctl =	snd_mixer_oss_ioctl,
-	.compat_ioctl =	snd_mixer_oss_ioctl_compat,
+static const struct file_operations snd_mixer_oss_f_ops = {
+	.owner		=	THIS_MODULE,
+	.open		=	snd_mixer_oss_open,
+	.release	=	snd_mixer_oss_release,
+	.llseek		=	no_llseek,
+	.unlocked_ioctl	=	snd_mixer_oss_ioctl,
+	.compat_ioctl	=	snd_mixer_oss_ioctl_compat,
 };
 
 /*
@@ -531,9 +528,9 @@ static void snd_mixer_oss_get_volume1_vol(struct snd_mixer_oss_file *fmixer,
 		return;
 
 	struct snd_ctl_elem_info *uinfo __free(kfree) =
-		kzalloc(sizeof(*uinfo), GFP_KERNEL);
+		kzalloc_obj(*uinfo);
 	struct snd_ctl_elem_value *uctl __free(kfree) =
-		kzalloc(sizeof(*uctl), GFP_KERNEL);
+		kzalloc_obj(*uctl);
 	if (uinfo == NULL || uctl == NULL)
 		return;
 	if (kctl->info(kctl, uinfo))
@@ -567,9 +564,9 @@ static void snd_mixer_oss_get_volume1_sw(struct snd_mixer_oss_file *fmixer,
 		return;
 
 	struct snd_ctl_elem_info *uinfo __free(kfree) =
-		kzalloc(sizeof(*uinfo), GFP_KERNEL);
+		kzalloc_obj(*uinfo);
 	struct snd_ctl_elem_value *uctl __free(kfree) =
-		kzalloc(sizeof(*uctl), GFP_KERNEL);
+		kzalloc_obj(*uctl);
 	if (uinfo == NULL || uctl == NULL)
 		return;
 	if (kctl->info(kctl, uinfo))
@@ -630,9 +627,9 @@ static void snd_mixer_oss_put_volume1_vol(struct snd_mixer_oss_file *fmixer,
 		return;
 
 	struct snd_ctl_elem_info *uinfo __free(kfree) =
-		kzalloc(sizeof(*uinfo), GFP_KERNEL);
+		kzalloc_obj(*uinfo);
 	struct snd_ctl_elem_value *uctl __free(kfree) =
-		kzalloc(sizeof(*uctl), GFP_KERNEL);
+		kzalloc_obj(*uctl);
 	if (uinfo == NULL || uctl == NULL)
 		return;
 	if (kctl->info(kctl, uinfo))
@@ -670,9 +667,9 @@ static void snd_mixer_oss_put_volume1_sw(struct snd_mixer_oss_file *fmixer,
 		return;
 
 	struct snd_ctl_elem_info *uinfo __free(kfree) =
-		kzalloc(sizeof(*uinfo), GFP_KERNEL);
+		kzalloc_obj(*uinfo);
 	struct snd_ctl_elem_value *uctl __free(kfree) =
-		kzalloc(sizeof(*uctl), GFP_KERNEL);
+		kzalloc_obj(*uctl);
 	if (uinfo == NULL || uctl == NULL)
 		return;
 	if (kctl->info(kctl, uinfo))
@@ -799,9 +796,9 @@ static int snd_mixer_oss_get_recsrc2(struct snd_mixer_oss_file *fmixer, unsigned
 	int err, idx;
 	
 	struct snd_ctl_elem_info *uinfo __free(kfree) =
-		kzalloc(sizeof(*uinfo), GFP_KERNEL);
+		kzalloc_obj(*uinfo);
 	struct snd_ctl_elem_value *uctl __free(kfree) =
-		kzalloc(sizeof(*uctl), GFP_KERNEL);
+		kzalloc_obj(*uctl);
 	if (uinfo == NULL || uctl == NULL)
 		return -ENOMEM;
 	guard(rwsem_read)(&card->controls_rwsem);
@@ -844,9 +841,9 @@ static int snd_mixer_oss_put_recsrc2(struct snd_mixer_oss_file *fmixer, unsigned
 	unsigned int idx;
 
 	struct snd_ctl_elem_info *uinfo __free(kfree) =
-		kzalloc(sizeof(*uinfo), GFP_KERNEL);
+		kzalloc_obj(*uinfo);
 	struct snd_ctl_elem_value *uctl __free(kfree) =
-		kzalloc(sizeof(*uctl), GFP_KERNEL);
+		kzalloc_obj(*uctl);
 	if (uinfo == NULL || uctl == NULL)
 		return -ENOMEM;
 	guard(rwsem_read)(&card->controls_rwsem);
@@ -894,7 +891,7 @@ static int snd_mixer_oss_build_test(struct snd_mixer_oss *mixer, struct slot *sl
 	int err;
 
 	struct snd_ctl_elem_info *info __free(kfree) =
-		kmalloc(sizeof(*info), GFP_KERNEL);
+		kmalloc_obj(*info);
 	if (!info)
 		return -ENOMEM;
 	scoped_guard(rwsem_read, &card->controls_rwsem) {
@@ -1028,7 +1025,7 @@ static int snd_mixer_oss_build_input(struct snd_mixer_oss *mixer,
 		kctl = snd_mixer_oss_test_id(mixer, "Capture Source", 0);
 	if (kctl) {
 		struct snd_ctl_elem_info *uinfo __free(kfree) =
-			kzalloc(sizeof(*uinfo), GFP_KERNEL);
+			kzalloc_obj(*uinfo);
 
 		if (!uinfo)
 			return -ENOMEM;
@@ -1056,7 +1053,7 @@ static int snd_mixer_oss_build_input(struct snd_mixer_oss *mixer,
 		}
 	}
 	if (slot.present != 0) {
-		pslot = kmalloc(sizeof(slot), GFP_KERNEL);
+		pslot = kmalloc_obj(slot);
 		if (! pslot)
 			return -ENOMEM;
 		*pslot = slot;
@@ -1316,7 +1313,7 @@ static int snd_mixer_oss_notify_handler(struct snd_card *card, int cmd)
 	if (cmd == SND_MIXER_OSS_NOTIFY_REGISTER) {
 		int idx, err;
 
-		mixer = kcalloc(2, sizeof(*mixer), GFP_KERNEL);
+		mixer = kzalloc_objs(*mixer, 2);
 		if (mixer == NULL)
 			return -ENOMEM;
 		mutex_init(&mixer->reg_mutex);

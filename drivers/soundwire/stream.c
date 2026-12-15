@@ -761,11 +761,11 @@ static int sdw_bank_switch(struct sdw_bus *bus, int m_rt_count)
 	int ret;
 	u16 addr;
 
-	wr_msg = kzalloc(sizeof(*wr_msg), GFP_KERNEL);
+	wr_msg = kzalloc_obj(*wr_msg);
 	if (!wr_msg)
 		return -ENOMEM;
 
-	wbuf = kzalloc(sizeof(*wbuf), GFP_KERNEL);
+	wbuf = kzalloc_obj(*wbuf);
 	if (!wbuf) {
 		ret = -ENOMEM;
 		goto error_1;
@@ -969,7 +969,7 @@ static struct sdw_port_runtime *sdw_port_alloc(struct list_head *port_list)
 {
 	struct sdw_port_runtime *p_rt;
 
-	p_rt = kzalloc(sizeof(*p_rt), GFP_KERNEL);
+	p_rt = kzalloc_obj(*p_rt);
 	if (!p_rt)
 		return NULL;
 
@@ -1061,14 +1061,23 @@ static int sdw_slave_port_config(struct sdw_slave *slave,
 
 	i = 0;
 	list_for_each_entry(p_rt, &s_rt->port_list, port_node) {
-		/*
-		 * TODO: Check valid port range as defined by DisCo/
-		 * slave
-		 */
 		if (!is_bpt_stream) {
 			ret = sdw_slave_port_is_valid_range(&slave->dev, port_config[i].num);
 			if (ret < 0)
 				return ret;
+
+			/*
+			 * A port in the generic valid range may still be unsupported by
+			 * the Slave or unavailable for the requested stream direction.
+			 */
+			if (!sdw_get_slave_dpn_prop(slave, s_rt->direction,
+						    port_config[i].num)) {
+				dev_err(&slave->dev,
+					"port %u not supported for %s\n",
+					port_config[i].num,
+					s_rt->direction == SDW_DATA_DIR_TX ? "TX" : "RX");
+				return -EINVAL;
+			}
 		} else if (port_config[i].num) {
 			return -EINVAL;
 		}
@@ -1144,7 +1153,7 @@ static struct sdw_slave_runtime
 {
 	struct sdw_slave_runtime *s_rt;
 
-	s_rt = kzalloc(sizeof(*s_rt), GFP_KERNEL);
+	s_rt = kzalloc_obj(*s_rt);
 	if (!s_rt)
 		return NULL;
 
@@ -1254,7 +1263,7 @@ static struct sdw_master_runtime
 		}
 	}
 
-	m_rt = kzalloc(sizeof(*m_rt), GFP_KERNEL);
+	m_rt = kzalloc_obj(*m_rt);
 	if (!m_rt)
 		return NULL;
 
@@ -1888,7 +1897,7 @@ struct sdw_stream_runtime *sdw_alloc_stream(const char *stream_name, enum sdw_st
 {
 	struct sdw_stream_runtime *stream;
 
-	stream = kzalloc(sizeof(*stream), GFP_KERNEL);
+	stream = kzalloc_obj(*stream);
 	if (!stream)
 		return NULL;
 
