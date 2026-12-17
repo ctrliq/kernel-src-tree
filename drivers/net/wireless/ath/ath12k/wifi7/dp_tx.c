@@ -224,12 +224,10 @@ tcl_ring_sel:
 
 		/*
 		 * The payload may have been shifted or even the entire buffer may have
-		 * been reallocated for alignment. In that case, hdr, eth and skb_cb
+		 * been reallocated for alignment. In that case, hdr and skb_cb
 		 * are stale pointers. Refresh them now for later dereference.
 		 */
 		hdr = (void *)skb->data;
-		if (eth)
-			eth = (struct ethhdr *)skb->data;
 		skb_cb = ATH12K_SKB_CB(skb);
 	}
 map:
