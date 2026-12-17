@@ -8877,8 +8877,10 @@ static int trace_array_options_get(void *tr_index)
 	guard(mutex)(&trace_types_lock);
 	list_for_each_entry(tr, &ftrace_trace_arrays, list) {
 		if (tr_index >= (void *)&tr->trace_flags_index[0] &&
-		    tr_index < (void *)&tr->trace_flags_index[TRACE_FLAGS_MAX_SIZE])
-			return __trace_array_get(tr);
+		    tr_index < (void *)&tr->trace_flags_index[TRACE_FLAGS_MAX_SIZE]) {
+			tr->ref++;
+			return 0;
+		}
 	}
 	return -ENODEV;
 }

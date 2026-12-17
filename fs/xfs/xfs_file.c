@@ -474,7 +474,7 @@ restart:
 	 */
 	if (xfs_is_zoned_inode(XFS_I(inode)) != !!ac) {
 		xfs_warn_ratelimited(XFS_I(inode)->i_mount,
-			"RT flag modifying during write for inode 0x%llx.",
+			"RT flag modifying during write for inode 0x%lx.",
 			inode->i_ino);
 		return -EINVAL;
 	}
@@ -594,7 +594,7 @@ xfs_dio_write_end_io(
 	 * they are converted.
 	 */
 	if (flags & IOMAP_DIO_UNWRITTEN) {
-		error = xfs_iomap_write_unwritten(ip, offset, size, true);
+		error = xfs_iomap_write_unwritten(ip, offset, size, true, 0);
 		goto out;
 	}
 
@@ -692,6 +692,17 @@ xfs_file_dio_write_aligned(
 	ret = xfs_file_write_checks(iocb, from, &iolock, ac);
 	if (ret)
 		goto out_unlock;
+
+	/*
+	 * O_APPEND moves the position and the file size limits shorten the
+	 * write, so only now is the range final.  If it is not block aligned,
+	 * this is the wrong path for it.  Return -EAGAIN to
+	 * xfs_file_dio_write(), which picks the path.
+	 */
+	if ((iocb->ki_pos | iov_iter_count(from)) & ip->i_mount->m_blockmask) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
 
 	/*
 	 * We don't need to hold the IOLOCK exclusively across the IO, so demote
@@ -831,6 +842,7 @@ xfs_file_dio_write(
 	struct xfs_inode	*ip = XFS_I(file_inode(iocb->ki_filp));
 	struct xfs_buftarg      *target = xfs_inode_buftarg(ip);
 	size_t			count = iov_iter_count(from);
+	ssize_t			ret;
 
 	/* direct I/O must be aligned to device logical sector size */
 	if ((iocb->ki_pos | count) & target->bt_logical_sectormask)
@@ -841,15 +853,34 @@ xfs_file_dio_write(
 	 * individual iovec segment, as they could end up with different
 	 * I/Os due to the way bio_iov_iter_get_pages works, and we'd
 	 * then overwrite an already written block.
+	 *
+	 * O_APPEND and the file size limits can still change the range, in
+	 * xfs_file_write_checks().  So a range that is block aligned here may
+	 * not stay so, and the write then comes back with -EAGAIN.  If we are
+	 * doing nonblocking user I/O, propagate the error.
 	 */
-	if (((iocb->ki_pos | count) & ip->i_mount->m_blockmask) ||
-	    (xfs_is_always_cow_inode(ip) &&
-	     (iov_iter_alignment(from) & ip->i_mount->m_blockmask)))
-		return xfs_file_dio_write_unaligned(ip, iocb, from);
-	if (xfs_is_zoned_inode(ip))
-		return xfs_file_dio_write_zoned(ip, iocb, from);
-	return xfs_file_dio_write_aligned(ip, iocb, from,
-			&xfs_direct_write_iomap_ops, &xfs_dio_write_ops, NULL);
+	if (!(((iocb->ki_pos | count) & ip->i_mount->m_blockmask) ||
+	      (xfs_is_always_cow_inode(ip) &&
+	       (iov_iter_alignment(from) & ip->i_mount->m_blockmask)))) {
+		if (xfs_is_zoned_inode(ip))
+			ret = xfs_file_dio_write_zoned(ip, iocb, from);
+		else
+			ret = xfs_file_dio_write_aligned(ip, iocb, from,
+					&xfs_direct_write_iomap_ops,
+					&xfs_dio_write_ops, NULL);
+		if (ret != -EAGAIN || (iocb->ki_flags & IOCB_NOWAIT))
+			return ret;
+	}
+
+	/*
+	 * Zoned inodes always write out of place, which does not work for a
+	 * part of a block.  Fall back to buffered I/O.
+	 */
+	if (xfs_is_zoned_inode(ip)) {
+		trace_xfs_reflink_bounce_dio_write(iocb, from);
+		return -ENOTBLK;
+	}
+	return xfs_file_dio_write_unaligned(ip, iocb, from);
 }
 
 static noinline ssize_t
@@ -1344,7 +1375,7 @@ __xfs_file_fallocate(
 	 */
 	if (xfs_falloc_needs_zoned_resv(ip, mode) != !!ac) {
 		xfs_warn_ratelimited(ip->i_mount,
-			"RT flag modifying during fallocate for inode 0x%llx.",
+			"RT flag modifying during fallocate for inode 0x%lx.",
 			inode->i_ino);
 		error = -EINVAL;
 		goto out_unlock;
@@ -1792,7 +1823,7 @@ __xfs_write_fault(
 	 */
 	if (xfs_is_zoned_inode(ip) != !!ac) {
 		xfs_warn_ratelimited(ip->i_mount,
-			"RT flag modifying during page fault for inode 0x%llx.",
+			"RT flag modifying during page fault for inode 0x%lx.",
 			inode->i_ino);
 		ret = VM_FAULT_NOPAGE;
 	} else if (IS_DAX(inode)) {

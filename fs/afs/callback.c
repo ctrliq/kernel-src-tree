@@ -140,6 +140,7 @@ static struct afs_volume *afs_lookup_volume_rcu(struct afs_cell *cell,
 			break;
 		if (!need_seqretry(&cell->volume_lock, seq))
 			break;
+		volume = NULL;
 	}
 
 	done_seqretry(&cell->volume_lock, seq);

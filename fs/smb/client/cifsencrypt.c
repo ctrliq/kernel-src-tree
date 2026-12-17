@@ -228,7 +228,7 @@ static __le64 find_timestamp(struct cifs_ses *ses)
 }
 
 static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
-			    const struct nls_table *nls_cp, struct shash_desc *hmacmd5)
+			    struct shash_desc *hmacmd5)
 {
 	int rc = 0;
 	int len;
@@ -238,9 +238,10 @@ static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
 	wchar_t *server;
 
 	/* calculate md4 hash of password */
-	E_md4hash(ses->password, nt_hash, nls_cp);
+	E_md4hash(ses->password, nt_hash, ses->local_nls);
 
 	rc = crypto_shash_setkey(hmacmd5->tfm, nt_hash, CIFS_NTHASH_SIZE);
+	memzero_explicit(nt_hash, sizeof(nt_hash));
 	if (rc) {
 		cifs_dbg(VFS, "%s: Could not set NT hash as a key, rc=%d\n", __func__, rc);
 		return rc;
@@ -259,7 +260,8 @@ static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
 		return -ENOMEM;
 
 	if (len) {
-		len = cifs_strtoUTF16(user, ses->user_name, len, nls_cp);
+		len = cifs_strtoUTF16(user, ses->user_name, len,
+				      ses->local_nls);
 		UniStrupr(user);
 	} else {
 		*(u16 *)user = 0;
@@ -281,7 +283,7 @@ static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
 			return -ENOMEM;
 
 		len = cifs_strtoUTF16((__le16 *)domain, ses->domainName, len,
-				      nls_cp);
+				      ses->local_nls);
 		rc = crypto_shash_update(hmacmd5, (char *)domain, 2 * len);
 		kfree(domain);
 		if (rc) {
@@ -296,7 +298,8 @@ static int calc_ntlmv2_hash(struct cifs_ses *ses, char *ntlmv2_hash,
 		if (server == NULL)
 			return -ENOMEM;
 
-		len = cifs_strtoUTF16((__le16 *)server, ses->ip_addr, len, nls_cp);
+		len = cifs_strtoUTF16((__le16 *)server, ses->ip_addr, len,
+				      ses->local_nls);
 		rc = crypto_shash_update(hmacmd5, (char *)server, 2 * len);
 		kfree(server);
 		if (rc) {
@@ -481,7 +484,7 @@ int setup_ntlmv2_rsp(struct cifs_ses *ses)
 	}
 
 	/* calculate ntlmv2_hash */
-	rc = calc_ntlmv2_hash(ses, ntlmv2_hash, nls_cp, hmacmd5);
+	rc = calc_ntlmv2_hash(ses, ntlmv2_hash, hmacmd5);
 	if (rc) {
 		cifs_dbg(VFS, "Could not get NTLMv2 hash, rc=%d\n", rc);
 		goto unlock;
@@ -518,6 +521,7 @@ int setup_ntlmv2_rsp(struct cifs_ses *ses)
 		cifs_dbg(VFS, "%s: Could not generate MD5 hash, rc=%d\n", __func__, rc);
 unlock:
 	cifs_server_unlock(ses->server);
+	memzero_explicit(ntlmv2_hash, sizeof(ntlmv2_hash));
 	cifs_free_hash(&hmacmd5);
 setup_ntlmv2_rsp_ret:
 	kfree_sensitive(tiblob);
@@ -539,7 +543,7 @@ calc_seckey(struct cifs_ses *ses)
 	ctx_arc4 = kmalloc_obj(*ctx_arc4);
 	if (!ctx_arc4) {
 		cifs_dbg(VFS, "Could not allocate arc4 context\n");
-		return -ENOMEM;
+		goto out_nomem;
 	}
 
 	cifs_arc4_setkey(ctx_arc4, ses->auth_key.response, CIFS_SESS_KEY_SIZE);
@@ -554,6 +558,10 @@ calc_seckey(struct cifs_ses *ses)
 	memzero_explicit(sec_key, CIFS_SESS_KEY_SIZE);
 	kfree_sensitive(ctx_arc4);
 	return 0;
+
+out_nomem:
+	memzero_explicit(sec_key, sizeof(sec_key));
+	return -ENOMEM;
 }
 
 void

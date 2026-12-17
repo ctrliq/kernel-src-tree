@@ -228,8 +228,6 @@ tcl_ring_sel:
 		 * are stale pointers. Refresh them now for later dereference.
 		 */
 		hdr = (void *)skb->data;
-		if (eth)
-			eth = (struct ethhdr *)skb->data;
 		skb_cb = ATH12K_SKB_CB(skb);
 	}
 map:
