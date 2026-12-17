@@ -1,0 +1,337 @@
+netfs: Remove the writethrough code
+
+jira KERNEL-2063
+Rebuild_History Non-Buildable kernel-6.12.0-264.27.1.el10_3
+commit-author David Howells <dhowells@redhat.com>
+commit 9f40ea2aac9e8ba0770d4661a9214601b50b36dd
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.27.1.el10_3/9f40ea2a.failed
+
+Remove the netfs writethrough code as it's very tricky to get the locking
+right and it will probably deadlock if used in conjunction with Ceph
+snapshots because it excludes writeback for the duration, but to flush out
+old snapshots, it does a synchronous flush that invokes writeback.
+
+Instead, O_SYNC writes do a flush after performing the write - which is
+already there as the callers of netfs_perform_write() all call
+generic_write_sync().
+
+	Signed-off-by: David Howells <dhowells@redhat.com>
+Link: https://patch.msgid.link/20260909072105.1663687-3-dhowells@redhat.com
+	Reviewed-by: Paulo Alcantara <pc@manguebit.org>
+cc: netfs@lists.linux.dev
+cc: linux-fsdevel@vger.kernel.org
+	Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 9f40ea2aac9e8ba0770d4661a9214601b50b36dd)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/netfs/buffered_write.c
+#	fs/netfs/internal.h
+diff --cc fs/netfs/buffered_write.c
+index 225091c9c36e,0afdd634ca86..000000000000
+--- a/fs/netfs/buffered_write.c
++++ b/fs/netfs/buffered_write.c
+@@@ -92,18 -91,10 +92,15 @@@ ssize_t netfs_perform_write(struct kioc
+  	struct inode *inode = file_inode(file);
+  	struct address_space *mapping = inode->i_mapping;
+  	struct netfs_inode *ctx = netfs_inode(inode);
+- 	struct writeback_control wbc = {
+- 		.sync_mode	= WB_SYNC_NONE,
+- 		.for_sync	= true,
+- 		.nr_to_write	= LONG_MAX,
+- 		.range_start	= iocb->ki_pos,
+- 		.range_end	= iocb->ki_pos + iter->count,
+- 	};
+- 	struct netfs_io_request *wreq = NULL;
+- 	struct folio *folio = NULL, *writethrough = NULL;
++ 	struct folio *folio = NULL;
+  	unsigned int bdp_flags = (iocb->ki_flags & IOCB_NOWAIT) ? BDP_ASYNC : 0;
+++<<<<<<< HEAD
+ +	ssize_t written = 0, ret, ret2;
+ +	loff_t pos = iocb->ki_pos;
+++=======
++ 	ssize_t written = 0, ret;
++ 	uoff_t pos = iocb->ki_pos;
+++>>>>>>> 9f40ea2aac9e (netfs: Remove the writethrough code)
+  	size_t max_chunk = mapping_max_folio_size(mapping);
+  	bool maybe_trouble = false;
+  
+diff --cc fs/netfs/internal.h
+index 786af76da98c,0f3c7250ae99..000000000000
+--- a/fs/netfs/internal.h
++++ b/fs/netfs/internal.h
+@@@ -217,13 -216,7 +216,17 @@@ void netfs_issue_write(struct netfs_io_
+  		       struct netfs_io_stream *stream);
+  size_t netfs_advance_write(struct netfs_io_request *wreq,
+  			   struct netfs_io_stream *stream,
+++<<<<<<< HEAD
+ +			   loff_t start, size_t len, bool to_eof);
+ +struct netfs_io_request *netfs_begin_writethrough(struct kiocb *iocb, size_t len);
+ +int netfs_advance_writethrough(struct netfs_io_request *wreq, struct writeback_control *wbc,
+ +			       struct folio *folio, size_t copied, bool to_page_end,
+ +			       struct folio **writethrough_cache);
+ +ssize_t netfs_end_writethrough(struct netfs_io_request *wreq, struct writeback_control *wbc,
+ +			       struct folio *writethrough_cache);
+++=======
++ 			   uoff_t start, size_t len, bool to_eof);
+++>>>>>>> 9f40ea2aac9e (netfs: Remove the writethrough code)
+  
+  /*
+   * write_retry.c
+diff --git a/fs/9p/vfs_addr.c b/fs/9p/vfs_addr.c
+index e4420591cf35..1dd2694d9ac5 100644
+--- a/fs/9p/vfs_addr.c
++++ b/fs/9p/vfs_addr.c
+@@ -100,7 +100,6 @@ static int v9fs_init_request(struct netfs_io_request *rreq, struct file *file)
+ {
+ 	struct p9_fid *fid;
+ 	bool writing = (rreq->origin == NETFS_READ_FOR_WRITE ||
+-			rreq->origin == NETFS_WRITETHROUGH ||
+ 			rreq->origin == NETFS_UNBUFFERED_WRITE ||
+ 			rreq->origin == NETFS_DIO_WRITE);
+ 
+diff --git a/fs/afs/file.c b/fs/afs/file.c
+index 1fcf67158d77..44d120a1c46e 100644
+--- a/fs/afs/file.c
++++ b/fs/afs/file.c
+@@ -397,7 +397,6 @@ static int afs_init_request(struct netfs_io_request *rreq, struct file *file)
+ 		}
+ 		break;
+ 	case NETFS_WRITEBACK:
+-	case NETFS_WRITETHROUGH:
+ 	case NETFS_UNBUFFERED_WRITE:
+ 	case NETFS_DIO_WRITE:
+ 		if (S_ISREG(rreq->inode->i_mode))
+* Unmerged path fs/netfs/buffered_write.c
+* Unmerged path fs/netfs/internal.h
+diff --git a/fs/netfs/main.c b/fs/netfs/main.c
+index 927badf3989d..609e22e8f76a 100644
+--- a/fs/netfs/main.c
++++ b/fs/netfs/main.c
+@@ -44,7 +44,6 @@ static const char *netfs_origins[nr__netfs_io_origin] = {
+ 	[NETFS_DIO_READ]		= "DR",
+ 	[NETFS_WRITEBACK]		= "WB",
+ 	[NETFS_WRITEBACK_SINGLE]	= "W1",
+-	[NETFS_WRITETHROUGH]		= "WT",
+ 	[NETFS_UNBUFFERED_WRITE]	= "UW",
+ 	[NETFS_DIO_WRITE]		= "DW",
+ 	[NETFS_PGPRIV2_COPY_TO_CACHE]	= "2C",
+diff --git a/fs/netfs/stats.c b/fs/netfs/stats.c
+index ab6b916addc4..9a607c4e62dd 100644
+--- a/fs/netfs/stats.c
++++ b/fs/netfs/stats.c
+@@ -32,7 +32,6 @@ atomic_t netfs_n_rh_write_zskip;
+ atomic_t netfs_n_rh_retry_read_req;
+ atomic_t netfs_n_rh_retry_read_subreq;
+ atomic_t netfs_n_wh_buffered_write;
+-atomic_t netfs_n_wh_writethrough;
+ atomic_t netfs_n_wh_dio_write;
+ atomic_t netfs_n_wh_writepages;
+ atomic_t netfs_n_wh_copy_to_cache;
+@@ -58,9 +57,8 @@ int netfs_stats_show(struct seq_file *m, void *v)
+ 		   atomic_read(&netfs_n_rh_read_single),
+ 		   atomic_read(&netfs_n_rh_write_begin),
+ 		   atomic_read(&netfs_n_rh_write_zskip));
+-	seq_printf(m, "Writes : BW=%u WT=%u DW=%u WP=%u 2C=%u\n",
++	seq_printf(m, "Writes : BW=%u DW=%u WP=%u 2C=%u\n",
+ 		   atomic_read(&netfs_n_wh_buffered_write),
+-		   atomic_read(&netfs_n_wh_writethrough),
+ 		   atomic_read(&netfs_n_wh_dio_write),
+ 		   atomic_read(&netfs_n_wh_writepages),
+ 		   atomic_read(&netfs_n_wh_copy_to_cache));
+diff --git a/fs/netfs/write_collect.c b/fs/netfs/write_collect.c
+index 210eb8f3958d..2eac588e37de 100644
+--- a/fs/netfs/write_collect.c
++++ b/fs/netfs/write_collect.c
+@@ -214,7 +214,6 @@ static void netfs_collect_write_results(struct netfs_io_request *wreq)
+ 	smp_rmb();
+ 	collected_to = ULLONG_MAX;
+ 	if (wreq->origin == NETFS_WRITEBACK ||
+-	    wreq->origin == NETFS_WRITETHROUGH ||
+ 	    wreq->origin == NETFS_PGPRIV2_COPY_TO_CACHE)
+ 		notes = NEED_UNLOCK;
+ 	else
+@@ -411,7 +410,6 @@ bool netfs_write_collection(struct netfs_io_request *wreq)
+ 	switch (wreq->origin) {
+ 	case NETFS_WRITEBACK:
+ 	case NETFS_WRITEBACK_SINGLE:
+-	case NETFS_WRITETHROUGH:
+ 		netfs_wb_end(ictx);
+ 		break;
+ 	default:
+diff --git a/fs/netfs/write_issue.c b/fs/netfs/write_issue.c
+index 851f6f93ad45..c20d03d2258d 100644
+--- a/fs/netfs/write_issue.c
++++ b/fs/netfs/write_issue.c
+@@ -96,7 +96,6 @@ struct netfs_io_request *netfs_create_write_req(struct address_space *mapping,
+ 	struct netfs_inode *ictx;
+ 	bool is_cacheable = (origin == NETFS_WRITEBACK ||
+ 			     origin == NETFS_WRITEBACK_SINGLE ||
+-			     origin == NETFS_WRITETHROUGH ||
+ 			     origin == NETFS_PGPRIV2_COPY_TO_CACHE);
+ 
+ 	wreq = netfs_alloc_request(mapping, file, start, 0, origin);
+@@ -367,11 +366,7 @@ static int netfs_write_folio(struct netfs_io_request *wreq,
+ 		streamw = true;
+ 	}
+ 
+-	if (wreq->origin == NETFS_WRITETHROUGH) {
+-		to_eof = false;
+-		if (flen > i_size - fpos)
+-			flen = i_size - fpos;
+-	} else if (flen > i_size - fpos) {
++	if (flen > i_size - fpos) {
+ 		flen = i_size - fpos;
+ 		if (!streamw)
+ 			folio_zero_segment(folio, flen, fsize);
+@@ -613,103 +608,6 @@ int netfs_writepages(struct address_space *mapping,
+ }
+ EXPORT_SYMBOL(netfs_writepages);
+ 
+-/*
+- * Begin a write operation for writing through the pagecache.
+- */
+-struct netfs_io_request *netfs_begin_writethrough(struct kiocb *iocb, size_t len)
+-{
+-	struct netfs_io_request *wreq = NULL;
+-	struct netfs_inode *ictx = netfs_inode(file_inode(iocb->ki_filp));
+-
+-	netfs_wb_begin(ictx, false);
+-
+-	wreq = netfs_create_write_req(iocb->ki_filp->f_mapping, iocb->ki_filp,
+-				      iocb->ki_pos, NETFS_WRITETHROUGH);
+-	if (IS_ERR(wreq)) {
+-		netfs_wb_end(ictx);
+-		return wreq;
+-	}
+-
+-	wreq->io_streams[0].avail = true;
+-	__set_bit(NETFS_RREQ_OFFLOAD_COLLECTION, &wreq->flags);
+-	trace_netfs_write(wreq, netfs_write_trace_writethrough);
+-	return wreq;
+-}
+-
+-/*
+- * Advance the state of the write operation used when writing through the
+- * pagecache.  Data has been copied into the pagecache that we need to append
+- * to the request.  If we've added more than wsize then we need to create a new
+- * subrequest.
+- */
+-int netfs_advance_writethrough(struct netfs_io_request *wreq, struct writeback_control *wbc,
+-			       struct folio *folio, size_t copied, bool to_page_end,
+-			       struct folio **writethrough_cache)
+-{
+-	int ret;
+-
+-	_enter("R=%x ic=%zu ws=%u cp=%zu tp=%u",
+-	       wreq->debug_id, wreq->buffer.iter.count, wreq->wsize, copied, to_page_end);
+-
+-	/* The folio is locked. */
+-
+-	if (*writethrough_cache != folio) {
+-		if (*writethrough_cache) {
+-			/* Did the folio get moved? */
+-			folio_put(*writethrough_cache);
+-			*writethrough_cache = NULL;
+-		}
+-		/* We can make multiple writes to the folio... */
+-		if (wreq->len == 0)
+-			trace_netfs_folio(folio, netfs_folio_trace_wthru);
+-		else
+-			trace_netfs_folio(folio, netfs_folio_trace_wthru_plus);
+-		*writethrough_cache = folio;
+-		folio_get(folio);
+-	}
+-
+-	wreq->len += copied;
+-
+-	if (!to_page_end) {
+-		folio_mark_dirty(folio);
+-		folio_unlock(folio);
+-		return 0;
+-	}
+-
+-	ret = netfs_write_folio(wreq, wbc, folio);
+-	folio_put(*writethrough_cache);
+-	*writethrough_cache = NULL;
+-	wreq->submitted = wreq->len;
+-	return ret;
+-}
+-
+-/*
+- * End a write operation used when writing through the pagecache.
+- */
+-ssize_t netfs_end_writethrough(struct netfs_io_request *wreq, struct writeback_control *wbc,
+-			       struct folio *writethrough_cache)
+-{
+-	ssize_t ret;
+-
+-	_enter("R=%x", wreq->debug_id);
+-
+-	if (writethrough_cache) {
+-		folio_lock(writethrough_cache);
+-		netfs_write_folio(wreq, wbc, writethrough_cache);
+-		folio_put(writethrough_cache);
+-		wreq->submitted = wreq->len;
+-	}
+-
+-	netfs_end_issue_write(wreq);
+-
+-	if (wreq->iocb)
+-		ret = -EIOCBQUEUED;
+-	else
+-		ret = netfs_wait_for_write(wreq);
+-	netfs_put_request(wreq, netfs_rreq_trace_put_return);
+-	return ret;
+-}
+-
+ /*
+  * Write some of a pending folio data back to the server and/or the cache.
+  */
+diff --git a/include/linux/netfs.h b/include/linux/netfs.h
+index 5545c7f63d2d..503f069fab76 100644
+--- a/include/linux/netfs.h
++++ b/include/linux/netfs.h
+@@ -209,7 +209,6 @@ enum netfs_io_origin {
+ 	NETFS_DIO_READ,			/* This is a direct I/O read */
+ 	NETFS_WRITEBACK,		/* This write was triggered by writepages */
+ 	NETFS_WRITEBACK_SINGLE,		/* This monolithic write was triggered by writepages */
+-	NETFS_WRITETHROUGH,		/* This write was made by netfs_perform_write() */
+ 	NETFS_UNBUFFERED_WRITE,		/* This is an unbuffered write */
+ 	NETFS_DIO_WRITE,		/* This is a direct I/O write */
+ 	NETFS_PGPRIV2_COPY_TO_CACHE,	/* [DEPRECATED] This is writing read data to the cache */
+diff --git a/include/trace/events/netfs.h b/include/trace/events/netfs.h
+index 4c76088d6b74..bdfbaf72a21d 100644
+--- a/include/trace/events/netfs.h
++++ b/include/trace/events/netfs.h
+@@ -30,8 +30,7 @@
+ 	EM(netfs_write_trace_dio_write,		"DIO-WRITE")	\
+ 	EM(netfs_write_trace_unbuffered_write,	"UNB-WRITE")	\
+ 	EM(netfs_write_trace_writeback,		"WRITEBACK")	\
+-	EM(netfs_write_trace_writeback_single,	"WB-SINGLE") \
+-	E_(netfs_write_trace_writethrough,	"WRITETHRU")
++	E_(netfs_write_trace_writeback_single,	"WB-SINGLE")
+ 
+ #define netfs_rreq_origins					\
+ 	EM(NETFS_READAHEAD,			"RA")		\
+@@ -43,7 +42,6 @@
+ 	EM(NETFS_DIO_READ,			"DR")		\
+ 	EM(NETFS_WRITEBACK,			"WB")		\
+ 	EM(NETFS_WRITEBACK_SINGLE,		"W1")		\
+-	EM(NETFS_WRITETHROUGH,			"WT")		\
+ 	EM(NETFS_UNBUFFERED_WRITE,		"UW")		\
+ 	EM(NETFS_DIO_WRITE,			"DW")		\
+ 	E_(NETFS_PGPRIV2_COPY_TO_CACHE,		"2C")
+@@ -223,9 +221,7 @@
+ 	EM(netfs_folio_trace_sched_copy,	"sched-copy")	\
+ 	EM(netfs_folio_trace_store,		"store")	\
+ 	EM(netfs_folio_trace_store_copy,	"store-copy")	\
+-	EM(netfs_folio_trace_store_plus,	"store+")	\
+-	EM(netfs_folio_trace_wthru,		"wthru")	\
+-	E_(netfs_folio_trace_wthru_plus,	"wthru+")
++	E_(netfs_folio_trace_store_plus,	"store+")
+ 
+ #define netfs_collect_contig_traces				\
+ 	EM(netfs_contig_trace_collect,		"Collect")	\
