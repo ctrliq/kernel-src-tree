@@ -1,0 +1,131 @@
+nvmet-auth: keep the old keys if the new ones fail
+
+jira KERNEL-2063
+cve CVE-2026-143286
+Rebuild_History Non-Buildable kernel-6.12.0-264.27.1.el10_3
+commit-author Josef Bacik <josef@toxicpanda.com>
+commit 41ad4af45ac90259c652135b24539a08a92a7491
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.27.1.el10_3/41ad4af4.failed
+
+AUTH_Negotiate on the admin queue has nvmet_setup_auth() reload the
+host's keys, and it frees the old host key first. If decoding the new
+secret fails, or an allocation does, the controller is left without a
+host key, which means no authentication at all: nvmet_check_auth_status()
+passes everything and I/O queue Connects no longer ask for it. configfs
+accepts any string starting with "DHHC-1:" and a digit, so one typo
+while changing a secret opens the namespaces to any connected admin
+queue.
+
+Decode the new keys first and only then replace the old ones.
+
+Fixes: db1312dd9548 ("nvmet: implement basic In-Band Authentication")
+	Cc: Hannes Reinecke <hare@suse.de>
+	Cc: Christoph Hellwig <hch@lst.de>
+	Cc: Sagi Grimberg <sagi@grimberg.me>
+	Cc: Chaitanya Kulkarni <kch@nvidia.com>
+	Reviewed-by: Hannes Reinecke <hare@kernel.org>
+	Reviewed-by: Christoph Hellwig <hch@lst.de>
+	Signed-off-by: Josef Bacik <josef@toxicpanda.com>
+	Signed-off-by: Jens Axboe <axboe@kernel.dk>
+	Signed-off-by: Keith Busch <kbusch@kernel.org>
+(cherry picked from commit 41ad4af45ac90259c652135b24539a08a92a7491)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/nvme/target/auth.c
+diff --cc drivers/nvme/target/auth.c
+index 0aced3d9d5b2,ccba84b1344e..000000000000
+--- a/drivers/nvme/target/auth.c
++++ b/drivers/nvme/target/auth.c
+@@@ -183,53 -173,41 +184,74 @@@ u8 nvmet_setup_auth(struct nvmet_ctrl *
+  		goto out_unlock;
+  	}
+  
+- 	if (host->dhchap_hash_id == ctrl->shash_id) {
+- 		pr_debug("Re-use existing hash ID %d\n",
+- 			 ctrl->shash_id);
+- 	} else {
+- 		ctrl->shash_id = host->dhchap_hash_id;
+- 	}
+- 
+- 	/* Skip the 'DHHC-1:XX:' prefix */
+- 	nvme_auth_free_key(ctrl->host_key);
+- 	ctrl->host_key = nvme_auth_extract_key(host->dhchap_secret + 10,
+- 					       host->dhchap_key_hash);
+- 	if (IS_ERR(ctrl->host_key)) {
++ 	/*
++ 	 * Skip the 'DHHC-1:XX:' prefix. Keep the old keys until the new ones
++ 	 * are there: a controller without a host key needs no authentication.
++ 	 */
++ 	host_key = nvme_auth_extract_key(host->dhchap_secret + 10,
++ 					 host->dhchap_key_hash);
++ 	if (IS_ERR(host_key)) {
+  		ret = NVME_AUTH_DHCHAP_FAILURE_NOT_USABLE;
+- 		ctrl->host_key = NULL;
+- 		goto out_free_hash;
++ 		goto out_unlock;
+  	}
+++<<<<<<< HEAD
+++=======
++ 	if (host->dhchap_ctrl_secret) {
++ 		ctrl_key = nvme_auth_extract_key(host->dhchap_ctrl_secret + 10,
++ 						 host->dhchap_ctrl_key_hash);
++ 		if (IS_ERR(ctrl_key)) {
++ 			nvme_auth_free_key(host_key);
++ 			ret = NVME_AUTH_DHCHAP_FAILURE_NOT_USABLE;
++ 			goto out_unlock;
++ 		}
++ 	}
++ 	nvme_auth_free_key(ctrl->host_key);
++ 	ctrl->host_key = host_key;
++ 	nvme_auth_free_key(ctrl->ctrl_key);
++ 	ctrl->ctrl_key = ctrl_key;
++ 	ctrl->shash_id = host->dhchap_hash_id;
++ #ifdef CONFIG_NVME_TARGET_AUTH_DEBUG
+++>>>>>>> 41ad4af45ac9 (nvmet-auth: keep the old keys if the new ones fail)
+  	pr_debug("%s: using hash %s key %*ph\n", __func__,
+  		 ctrl->host_key->hash > 0 ?
+  		 nvme_auth_hmac_name(ctrl->host_key->hash) : "none",
+  		 (int)ctrl->host_key->len, ctrl->host_key->key);
+++<<<<<<< HEAD
+ +
+ +	nvme_auth_free_key(ctrl->ctrl_key);
+ +	if (!host->dhchap_ctrl_secret) {
+ +		ctrl->ctrl_key = NULL;
+ +		goto out_unlock;
+ +	}
+ +
+ +	ctrl->ctrl_key = nvme_auth_extract_key(host->dhchap_ctrl_secret + 10,
+ +					       host->dhchap_ctrl_key_hash);
+ +	if (IS_ERR(ctrl->ctrl_key)) {
+ +		ret = NVME_AUTH_DHCHAP_FAILURE_NOT_USABLE;
+ +		ctrl->ctrl_key = NULL;
+ +		goto out_free_hash;
+ +	}
+ +	pr_debug("%s: using ctrl hash %s key %*ph\n", __func__,
+ +		 ctrl->ctrl_key->hash > 0 ?
+ +		 nvme_auth_hmac_name(ctrl->ctrl_key->hash) : "none",
+ +		 (int)ctrl->ctrl_key->len, ctrl->ctrl_key->key);
+ +
+ +out_free_hash:
+ +	if (ret) {
+ +		if (ctrl->host_key) {
+ +			nvme_auth_free_key(ctrl->host_key);
+ +			ctrl->host_key = NULL;
+ +		}
+ +		ctrl->shash_id = 0;
+ +	}
+++=======
++ 	if (ctrl->ctrl_key)
++ 		pr_debug("%s: using ctrl hash %s key %*ph\n", __func__,
++ 			 ctrl->ctrl_key->hash > 0 ?
++ 			 nvme_auth_hmac_name(ctrl->ctrl_key->hash) : "none",
++ 			 (int)ctrl->ctrl_key->len, ctrl->ctrl_key->key);
++ #endif
+++>>>>>>> 41ad4af45ac9 (nvmet-auth: keep the old keys if the new ones fail)
+  out_unlock:
+  	up_read(&nvmet_config_sem);
+  
+* Unmerged path drivers/nvme/target/auth.c
