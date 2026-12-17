@@ -54,7 +54,11 @@ do {									\
  * ~0UL when the bounds check succeeds and 0 otherwise
  * @index: array element index
  * @size: number of elements in array
+ *
+ * For BPF programs, the generic implementation from linux/nospec.h is used
+ * since BPF cannot handle architecture-specific inline assembly.
  */
+#ifndef __BPF__
 #define array_index_mask_nospec array_index_mask_nospec
 static __always_inline unsigned long array_index_mask_nospec(unsigned long index,
 							     unsigned long size)
@@ -72,6 +76,7 @@ static __always_inline unsigned long array_index_mask_nospec(unsigned long index
 	    :"=d" (mask) : "d" (size), "d" (index) :"cc");
 	return ~mask;
 }
+#endif
 
 #include <asm-generic/barrier.h>
 
