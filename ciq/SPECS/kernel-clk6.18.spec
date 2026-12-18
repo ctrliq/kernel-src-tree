@@ -4058,6 +4058,8 @@ if [ `uname -i` == "x86_64" -o `uname -i` == "i386" ] &&\
 fi}\
 mkdir -p %{_localstatedir}/lib/rpm-state/%{name}\
 touch %{_localstatedir}/lib/rpm-state/%{name}/installing_core_%{KVERREL}%{?-v:+%{-v*}}\
+# Modules may have run %%post first; core's kernel-install owns this initramfs.\
+rm -f %{_localstatedir}/lib/rpm-state/%{name}/need_to_run_dracut_%{KVERREL}%{?-v:+%{-v*}}\
 %{nil}
 
 #
