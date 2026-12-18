@@ -1,0 +1,107 @@
+vdpa_sim_blk: reject out-of-range sector starts
+
+jira KERNEL-2081
+cve CVE-2026-97991
+Rebuild_History Non-Buildable kernel-4.18.0-553.200.1.el8_10
+commit-author Linfeng Sun <linfeng.sun.dev@gmail.com>
+commit 0a8693f00c408d85f086ad85d29e7030bf1e2055
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.200.1.el8_10/0a8693f0.failed
+
+vdpasim_blk_check_range() logs an invalid start sector but continues
+validating the request.  The subsequent unsigned capacity subtraction can
+underflow and let an out-of-range buffer offset reach the data path.
+
+The invalid offset is used by three request paths.  VIRTIO_BLK_T_OUT
+copies guest data to blk->buffer + offset through
+vringh_iov_pull_iotlb(), causing an out-of-bounds write in
+_copy_from_iter() or memcpy().  VIRTIO_BLK_T_IN copies from
+blk->buffer + offset to the guest through vringh_iov_push_iotlb(),
+causing an out-of-bounds read in _copy_to_iter().
+VIRTIO_BLK_T_WRITE_ZEROES passes blk->buffer + offset to memset(),
+causing an out-of-bounds write.
+
+Reject starts at or beyond the capacity before the subtraction.  Treat the
+capacity boundary as invalid because the IN and OUT paths round byte counts
+down to sectors for validation but later copy the original byte counts.  A
+sub-sector request at the capacity boundary would otherwise still access
+past the end of the buffer.
+
+I found this bug myself, though the patch was written with AI assistance.
+
+Fixes: 7d189f617f83 ("vdpa_sim_blk: implement ramdisk behaviour")
+Assisted-by: OpenAI-Codex:GPT-5
+	Signed-off-by: Linfeng Sun <linfeng.sun.dev@gmail.com>
+	Signed-off-by: Michael S. Tsirkin <mst@redhat.com>
+Message-ID: <20260901094800.25475-1-linfeng.sun.dev@gmail.com>
+(cherry picked from commit 0a8693f00c408d85f086ad85d29e7030bf1e2055)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/vdpa/vdpa_sim/vdpa_sim_blk.c
+diff --cc drivers/vdpa/vdpa_sim/vdpa_sim_blk.c
+index 42d401d43911,76dd5b0828d7..000000000000
+--- a/drivers/vdpa/vdpa_sim/vdpa_sim_blk.c
++++ b/drivers/vdpa/vdpa_sim/vdpa_sim_blk.c
+@@@ -38,18 -43,62 +38,41 @@@
+  
+  static char vdpasim_blk_id[VIRTIO_BLK_ID_BYTES] = "vdpa_blk_sim";
+  
+ -static bool shared_backend;
+ -module_param(shared_backend, bool, 0444);
+ -MODULE_PARM_DESC(shared_backend, "Enable the shared backend between virtio-blk devices");
+ -
+ -static void *shared_buffer;
+ -/* mutex to synchronize shared_buffer access */
+ -static DEFINE_MUTEX(shared_buffer_mutex);
+ -
+ -static void vdpasim_blk_buffer_lock(struct vdpasim_blk *blk)
+ +static bool vdpasim_blk_check_range(u64 start_sector, size_t range_size)
+  {
+ -	if (blk->shared_backend)
+ -		mutex_lock(&shared_buffer_mutex);
+ -}
+ +	u64 range_sectors = range_size >> SECTOR_SHIFT;
+  
+++<<<<<<< HEAD
+ +	if (range_size > VDPASIM_BLK_SIZE_MAX * VDPASIM_BLK_SEG_MAX)
+++=======
++ static void vdpasim_blk_buffer_unlock(struct vdpasim_blk *blk)
++ {
++ 	if (blk->shared_backend)
++ 		mutex_unlock(&shared_buffer_mutex);
++ }
++ 
++ static bool vdpasim_blk_check_range(struct vdpasim *vdpasim, u64 start_sector,
++ 				    u64 num_sectors, u64 max_sectors)
++ {
++ 	if (start_sector >= VDPASIM_BLK_CAPACITY) {
++ 		dev_dbg(&vdpasim->vdpa.dev,
++ 			"starting sector exceeds the capacity - start: 0x%llx capacity: 0x%x\n",
++ 			start_sector, VDPASIM_BLK_CAPACITY);
++ 		return false;
++ 	}
++ 
++ 	if (num_sectors > max_sectors) {
++ 		dev_dbg(&vdpasim->vdpa.dev,
++ 			"number of sectors exceeds the max allowed in a request - num: 0x%llx max: 0x%llx\n",
++ 			num_sectors, max_sectors);
+++>>>>>>> 0a8693f00c40 (vdpa_sim_blk: reject out-of-range sector starts)
+  		return false;
+ -	}
+  
+ -	if (num_sectors > VDPASIM_BLK_CAPACITY - start_sector) {
+ -		dev_dbg(&vdpasim->vdpa.dev,
+ -			"request exceeds the capacity - start: 0x%llx num: 0x%llx capacity: 0x%x\n",
+ -			start_sector, num_sectors, VDPASIM_BLK_CAPACITY);
+ +	if (start_sector > VDPASIM_BLK_CAPACITY)
+ +		return false;
+ +
+ +	if (range_sectors > VDPASIM_BLK_CAPACITY - start_sector)
+  		return false;
+ -	}
+  
+  	return true;
+  }
+* Unmerged path drivers/vdpa/vdpa_sim/vdpa_sim_blk.c
