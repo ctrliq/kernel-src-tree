@@ -1,0 +1,421 @@
+net: mana: Allow variable size indirection table
+
+jira KERNEL-2081
+Rebuild_History Non-Buildable kernel-4.18.0-553.200.1.el8_10
+commit-author Shradha Gupta <shradhagupta@linux.microsoft.com>
+commit 7fc45cb68696c7213c484ec81892bc8a986fde52
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.200.1.el8_10/7fc45cb6.failed
+
+Allow variable size indirection table allocation in MANA instead
+of using a constant value MANA_INDIRECT_TABLE_SIZE.
+The size is now derived from the MANA_QUERY_VPORT_CONFIG and the
+indirection table is allocated dynamically.
+
+	Signed-off-by: Shradha Gupta <shradhagupta@linux.microsoft.com>
+Link: https://lore.kernel.org/r/1718015319-9609-1-git-send-email-shradhagupta@linux.microsoft.com
+	Reviewed-by: Dexuan Cui <decui@microsoft.com>
+	Reviewed-by: Haiyang Zhang <haiyangz@microsoft.com>
+	Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit 7fc45cb68696c7213c484ec81892bc8a986fde52)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/net/ethernet/microsoft/mana/mana_ethtool.c
+diff --cc drivers/net/ethernet/microsoft/mana/mana_ethtool.c
+index 7695aa195025,146d5db1792f..000000000000
+--- a/drivers/net/ethernet/microsoft/mana/mana_ethtool.c
++++ b/drivers/net/ethernet/microsoft/mana/mana_ethtool.c
+@@@ -246,25 -245,26 +246,33 @@@ static u32 mana_get_rxfh_key_size(struc
+  
+  static u32 mana_rss_indir_size(struct net_device *ndev)
+  {
+- 	return MANA_INDIRECT_TABLE_SIZE;
++ 	struct mana_port_context *apc = netdev_priv(ndev);
++ 
++ 	return apc->indir_table_sz;
+  }
+  
+ -static int mana_get_rxfh(struct net_device *ndev,
+ -			 struct ethtool_rxfh_param *rxfh)
+ +static int mana_get_rxfh(struct net_device *ndev, u32 *indir, u8 *key,
+ +			 u8 *hfunc)
+  {
+  	struct mana_port_context *apc = netdev_priv(ndev);
+  	int i;
+  
+ -	rxfh->hfunc = ETH_RSS_HASH_TOP; /* Toeplitz */
+ +	if (hfunc)
+ +		*hfunc = ETH_RSS_HASH_TOP; /* Toeplitz */
+  
+++<<<<<<< HEAD
+ +	if (indir) {
+ +		for (i = 0; i < MANA_INDIRECT_TABLE_SIZE; i++)
+ +			indir[i] = apc->indir_table[i];
+++=======
++ 	if (rxfh->indir) {
++ 		for (i = 0; i < apc->indir_table_sz; i++)
++ 			rxfh->indir[i] = apc->indir_table[i];
+++>>>>>>> 7fc45cb68696 (net: mana: Allow variable size indirection table)
+  	}
+  
+ -	if (rxfh->key)
+ -		memcpy(rxfh->key, apc->hashkey, MANA_HASH_KEY_SIZE);
+ +	if (key)
+ +		memcpy(key, apc->hashkey, MANA_HASH_KEY_SIZE);
+  
+  	return 0;
+  }
+@@@ -281,18 -282,25 +289,31 @@@ static int mana_set_rxfh(struct net_dev
+  	if (!apc->port_is_up)
+  		return -EOPNOTSUPP;
+  
+ -	if (rxfh->hfunc != ETH_RSS_HASH_NO_CHANGE &&
+ -	    rxfh->hfunc != ETH_RSS_HASH_TOP)
+ +	if (hfunc != ETH_RSS_HASH_NO_CHANGE && hfunc != ETH_RSS_HASH_TOP)
+  		return -EOPNOTSUPP;
+  
+++<<<<<<< HEAD
+ +	if (indir) {
+ +		for (i = 0; i < MANA_INDIRECT_TABLE_SIZE; i++)
+ +			if (indir[i] >= apc->num_queues)
+ +				return -EINVAL;
+++=======
++ 	save_table = kcalloc(apc->indir_table_sz, sizeof(u32), GFP_KERNEL);
++ 	if (!save_table)
++ 		return -ENOMEM;
++ 
++ 	if (rxfh->indir) {
++ 		for (i = 0; i < apc->indir_table_sz; i++)
++ 			if (rxfh->indir[i] >= apc->num_queues) {
++ 				err = -EINVAL;
++ 				goto cleanup;
++ 			}
+++>>>>>>> 7fc45cb68696 (net: mana: Allow variable size indirection table)
+  
+  		update_table = true;
+- 		for (i = 0; i < MANA_INDIRECT_TABLE_SIZE; i++) {
++ 		for (i = 0; i < apc->indir_table_sz; i++) {
+  			save_table[i] = apc->indir_table[i];
+ -			apc->indir_table[i] = rxfh->indir[i];
+ +			apc->indir_table[i] = indir[i];
+  		}
+  	}
+  
+diff --git a/drivers/infiniband/hw/mana/qp.c b/drivers/infiniband/hw/mana/qp.c
+index dadf0172087d..cd4d1bbc0506 100644
+--- a/drivers/infiniband/hw/mana/qp.c
++++ b/drivers/infiniband/hw/mana/qp.c
+@@ -26,7 +26,7 @@ static int mana_ib_cfg_vport_steering(struct mana_ib_dev *dev,
+ 	if (rx_hash_key_len > sizeof(req->hashkey))
+ 		return -EINVAL;
+ 
+-	req_buf_size = struct_size(req, indir_tab, MANA_INDIRECT_TABLE_SIZE);
++	req_buf_size = struct_size(req, indir_tab, MANA_INDIRECT_TABLE_DEF_SIZE);
+ 	req = kzalloc(req_buf_size, GFP_KERNEL);
+ 	if (!req)
+ 		return -ENOMEM;
+@@ -46,18 +46,18 @@ static int mana_ib_cfg_vport_steering(struct mana_ib_dev *dev,
+ 	if (log_ind_tbl_size)
+ 		req->rss_enable = true;
+ 
+-	req->num_indir_entries = MANA_INDIRECT_TABLE_SIZE;
++	req->num_indir_entries = MANA_INDIRECT_TABLE_DEF_SIZE;
+ 	req->indir_tab_offset = offsetof(struct mana_cfg_rx_steer_req_v2,
+ 					 indir_tab);
+ 	req->update_indir_tab = true;
+ 	req->cqe_coalescing_enable = 1;
+ 
+ 	/* The ind table passed to the hardware must have
+-	 * MANA_INDIRECT_TABLE_SIZE entries. Adjust the verb
++	 * MANA_INDIRECT_TABLE_DEF_SIZE entries. Adjust the verb
+ 	 * ind_table to MANA_INDIRECT_TABLE_SIZE if required
+ 	 */
+ 	ibdev_dbg(&dev->ib_dev, "ind table size %u\n", 1 << log_ind_tbl_size);
+-	for (i = 0; i < MANA_INDIRECT_TABLE_SIZE; i++) {
++	for (i = 0; i < MANA_INDIRECT_TABLE_DEF_SIZE; i++) {
+ 		req->indir_tab[i] = ind_table[i % (1 << log_ind_tbl_size)];
+ 		ibdev_dbg(&dev->ib_dev, "index %u handle 0x%llx\n", i,
+ 			  req->indir_tab[i]);
+@@ -151,7 +151,7 @@ static int mana_ib_create_qp_rss(struct ib_qp *ibqp, struct ib_pd *pd,
+ 	}
+ 
+ 	ind_tbl_size = 1 << ind_tbl->log_ind_tbl_size;
+-	if (ind_tbl_size > MANA_INDIRECT_TABLE_SIZE) {
++	if (ind_tbl_size > MANA_INDIRECT_TABLE_DEF_SIZE) {
+ 		ibdev_dbg(&mdev->ib_dev,
+ 			  "Indirect table size %d exceeding limit\n",
+ 			  ind_tbl_size);
+diff --git a/drivers/net/ethernet/microsoft/mana/mana_en.c b/drivers/net/ethernet/microsoft/mana/mana_en.c
+index faf6db65d088..20632576c553 100644
+--- a/drivers/net/ethernet/microsoft/mana/mana_en.c
++++ b/drivers/net/ethernet/microsoft/mana/mana_en.c
+@@ -477,7 +477,7 @@ static int mana_get_tx_queue(struct net_device *ndev, struct sk_buff *skb,
+ 	struct sock *sk = skb->sk;
+ 	int txq;
+ 
+-	txq = apc->indir_table[hash & MANA_INDIRECT_TABLE_MASK];
++	txq = apc->indir_table[hash & (apc->indir_table_sz - 1)];
+ 
+ 	if (txq != old_q && sk && sk_fullsock(sk) &&
+ 	    rcu_access_pointer(sk->sk_dst_cache))
+@@ -717,6 +717,13 @@ static void mana_cleanup_port_context(struct mana_port_context *apc)
+ 	apc->rxqs = NULL;
+ }
+ 
++static void mana_cleanup_indir_table(struct mana_port_context *apc)
++{
++	apc->indir_table_sz = 0;
++	kfree(apc->indir_table);
++	kfree(apc->rxobj_table);
++}
++
+ static int mana_init_port_context(struct mana_port_context *apc)
+ {
+ 	apc->rxqs = kcalloc(apc->num_queues, sizeof(struct mana_rxq *),
+@@ -958,7 +965,16 @@ static int mana_query_vport_cfg(struct mana_port_context *apc, u32 vport_index,
+ 
+ 	*max_sq = resp.max_num_sq;
+ 	*max_rq = resp.max_num_rq;
+-	*num_indir_entry = resp.num_indirection_ent;
++	if (resp.num_indirection_ent > 0 &&
++	    resp.num_indirection_ent <= MANA_INDIRECT_TABLE_MAX_SIZE &&
++	    is_power_of_2(resp.num_indirection_ent)) {
++		*num_indir_entry = resp.num_indirection_ent;
++	} else {
++		netdev_warn(apc->ndev,
++			    "Setting indirection table size to default %d for vPort %d\n",
++			    MANA_INDIRECT_TABLE_DEF_SIZE, apc->port_idx);
++		*num_indir_entry = MANA_INDIRECT_TABLE_DEF_SIZE;
++	}
+ 
+ 	apc->port_handle = resp.vport;
+ 	ether_addr_copy(apc->mac_addr, resp.mac_addr);
+@@ -1050,14 +1066,13 @@ static int mana_cfg_vport_steering(struct mana_port_context *apc,
+ 				   bool update_default_rxobj, bool update_key,
+ 				   bool update_tab)
+ {
+-	u16 num_entries = MANA_INDIRECT_TABLE_SIZE;
+ 	struct mana_cfg_rx_steer_req_v2 *req;
+ 	struct mana_cfg_rx_steer_resp resp = {};
+ 	struct net_device *ndev = apc->ndev;
+ 	u32 req_buf_size;
+ 	int err;
+ 
+-	req_buf_size = struct_size(req, indir_tab, num_entries);
++	req_buf_size = struct_size(req, indir_tab, apc->indir_table_sz);
+ 	req = kzalloc(req_buf_size, GFP_KERNEL);
+ 	if (!req)
+ 		return -ENOMEM;
+@@ -1068,7 +1083,7 @@ static int mana_cfg_vport_steering(struct mana_port_context *apc,
+ 	req->hdr.req.msg_version = GDMA_MESSAGE_V2;
+ 
+ 	req->vport = apc->port_handle;
+-	req->num_indir_entries = num_entries;
++	req->num_indir_entries = apc->indir_table_sz;
+ 	req->indir_tab_offset = offsetof(struct mana_cfg_rx_steer_req_v2,
+ 					 indir_tab);
+ 	req->rx_enable = rx;
+@@ -1107,7 +1122,7 @@ static int mana_cfg_vport_steering(struct mana_port_context *apc,
+ 	}
+ 
+ 	netdev_info(ndev, "Configured steering vPort %llu entries %u\n",
+-		    apc->port_handle, num_entries);
++		    apc->port_handle, apc->indir_table_sz);
+ out:
+ 	kfree(req);
+ 	return err;
+@@ -2281,11 +2296,33 @@ static int mana_create_vport(struct mana_port_context *apc,
+ 	return mana_create_txq(apc, net);
+ }
+ 
++static int mana_rss_table_alloc(struct mana_port_context *apc)
++{
++	if (!apc->indir_table_sz) {
++		netdev_err(apc->ndev,
++			   "Indirection table size not set for vPort %d\n",
++			   apc->port_idx);
++		return -EINVAL;
++	}
++
++	apc->indir_table = kcalloc(apc->indir_table_sz, sizeof(u32), GFP_KERNEL);
++	if (!apc->indir_table)
++		return -ENOMEM;
++
++	apc->rxobj_table = kcalloc(apc->indir_table_sz, sizeof(mana_handle_t), GFP_KERNEL);
++	if (!apc->rxobj_table) {
++		kfree(apc->indir_table);
++		return -ENOMEM;
++	}
++
++	return 0;
++}
++
+ static void mana_rss_table_init(struct mana_port_context *apc)
+ {
+ 	int i;
+ 
+-	for (i = 0; i < MANA_INDIRECT_TABLE_SIZE; i++)
++	for (i = 0; i < apc->indir_table_sz; i++)
+ 		apc->indir_table[i] =
+ 			ethtool_rxfh_indir_default(i, apc->num_queues);
+ }
+@@ -2298,7 +2335,7 @@ int mana_config_rss(struct mana_port_context *apc, enum TRI_STATE rx,
+ 	int i;
+ 
+ 	if (update_tab) {
+-		for (i = 0; i < MANA_INDIRECT_TABLE_SIZE; i++) {
++		for (i = 0; i < apc->indir_table_sz; i++) {
+ 			queue_idx = apc->indir_table[i];
+ 			apc->rxobj_table[i] = apc->rxqs[queue_idx]->rxobj;
+ 		}
+@@ -2403,7 +2440,6 @@ static int mana_init_port(struct net_device *ndev)
+ 	struct mana_port_context *apc = netdev_priv(ndev);
+ 	u32 max_txq, max_rxq, max_queues;
+ 	int port_idx = apc->port_idx;
+-	u32 num_indirect_entries;
+ 	int err;
+ 
+ 	err = mana_init_port_context(apc);
+@@ -2411,7 +2447,7 @@ static int mana_init_port(struct net_device *ndev)
+ 		return err;
+ 
+ 	err = mana_query_vport_cfg(apc, port_idx, &max_txq, &max_rxq,
+-				   &num_indirect_entries);
++				   &apc->indir_table_sz);
+ 	if (err) {
+ 		netdev_err(ndev, "Failed to query info for vPort %d\n",
+ 			   port_idx);
+@@ -2660,6 +2696,10 @@ static int mana_probe_port(struct mana_context *ac, int port_idx,
+ 	if (err)
+ 		goto free_net;
+ 
++	err = mana_rss_table_alloc(apc);
++	if (err)
++		goto reset_apc;
++
+ 	netdev_lockdep_set_classes(ndev);
+ 
+ 	ndev->hw_features = NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
+@@ -2673,11 +2713,13 @@ static int mana_probe_port(struct mana_context *ac, int port_idx,
+ 	err = register_netdev(ndev);
+ 	if (err) {
+ 		netdev_err(ndev, "Unable to register netdev.\n");
+-		goto reset_apc;
++		goto free_indir;
+ 	}
+ 
+ 	return 0;
+ 
++free_indir:
++	mana_cleanup_indir_table(apc);
+ reset_apc:
+ 	kfree(apc->rxqs);
+ 	apc->rxqs = NULL;
+@@ -2808,16 +2850,30 @@ int mana_probe(struct gdma_dev *gd, bool resuming)
+ 	if (!resuming) {
+ 		for (i = 0; i < ac->num_ports; i++) {
+ 			err = mana_probe_port(ac, i, &ac->ports[i]);
+-			if (err)
++			/* we log the port for which the probe failed and stop
++			 * probes for subsequent ports.
++			 * Note that we keep running ports, for which the probes
++			 * were successful, unless add_adev fails too
++			 */
++			if (err) {
++				dev_err(dev, "Probe Failed for port %d\n", i);
+ 				break;
++			}
+ 		}
+ 	} else {
+ 		for (i = 0; i < ac->num_ports; i++) {
+ 			rtnl_lock();
+ 			err = mana_attach(ac->ports[i]);
+ 			rtnl_unlock();
+-			if (err)
++			/* we log the port for which the attach failed and stop
++			 * attach for subsequent ports
++			 * Note that we keep running ports, for which the attach
++			 * were successful, unless add_adev fails too
++			 */
++			if (err) {
++				dev_err(dev, "Attach Failed for port %d\n", i);
+ 				break;
++			}
+ 		}
+ 	}
+ 
+@@ -2833,6 +2889,7 @@ void mana_remove(struct gdma_dev *gd, bool suspending)
+ {
+ 	struct gdma_context *gc = gd->gdma_context;
+ 	struct mana_context *ac = gd->driver_data;
++	struct mana_port_context *apc;
+ 	struct device *dev = gc->dev;
+ 	struct net_device *ndev;
+ 	int err;
+@@ -2844,6 +2901,7 @@ void mana_remove(struct gdma_dev *gd, bool suspending)
+ 
+ 	for (i = 0; i < ac->num_ports; i++) {
+ 		ndev = ac->ports[i];
++		apc = netdev_priv(ndev);
+ 		if (!ndev) {
+ 			if (i == 0)
+ 				dev_err(dev, "No net device to remove\n");
+@@ -2867,6 +2925,7 @@ void mana_remove(struct gdma_dev *gd, bool suspending)
+ 		}
+ 
+ 		unregister_netdevice(ndev);
++		mana_cleanup_indir_table(apc);
+ 
+ 		rtnl_unlock();
+ 
+* Unmerged path drivers/net/ethernet/microsoft/mana/mana_ethtool.c
+diff --git a/include/net/mana/gdma.h b/include/net/mana/gdma.h
+index 27684135bb4d..c547756c4284 100644
+--- a/include/net/mana/gdma.h
++++ b/include/net/mana/gdma.h
+@@ -543,11 +543,13 @@ enum {
+  */
+ #define GDMA_DRV_CAP_FLAG_1_NAPI_WKDONE_FIX BIT(2)
+ #define GDMA_DRV_CAP_FLAG_1_HWC_TIMEOUT_RECONFIG BIT(3)
++#define GDMA_DRV_CAP_FLAG_1_VARIABLE_INDIRECTION_TABLE_SUPPORT BIT(5)
+ 
+ #define GDMA_DRV_CAP_FLAGS1 \
+ 	(GDMA_DRV_CAP_FLAG_1_EQ_SHARING_MULTI_VPORT | \
+ 	 GDMA_DRV_CAP_FLAG_1_NAPI_WKDONE_FIX | \
+-	 GDMA_DRV_CAP_FLAG_1_HWC_TIMEOUT_RECONFIG)
++	 GDMA_DRV_CAP_FLAG_1_HWC_TIMEOUT_RECONFIG | \
++	 GDMA_DRV_CAP_FLAG_1_VARIABLE_INDIRECTION_TABLE_SUPPORT)
+ 
+ #define GDMA_DRV_CAP_FLAGS2 0
+ 
+diff --git a/include/net/mana/mana.h b/include/net/mana/mana.h
+index 10c50a4ed884..b9b2ec121c47 100644
+--- a/include/net/mana/mana.h
++++ b/include/net/mana/mana.h
+@@ -28,8 +28,8 @@ enum TRI_STATE {
+ };
+ 
+ /* Number of entries for hardware indirection table must be in power of 2 */
+-#define MANA_INDIRECT_TABLE_SIZE 64
+-#define MANA_INDIRECT_TABLE_MASK (MANA_INDIRECT_TABLE_SIZE - 1)
++#define MANA_INDIRECT_TABLE_MAX_SIZE 512
++#define MANA_INDIRECT_TABLE_DEF_SIZE 64
+ 
+ /* The Toeplitz hash key's length in bytes: should be multiple of 8 */
+ #define MANA_HASH_KEY_SIZE 40
+@@ -405,10 +405,11 @@ struct mana_port_context {
+ 	struct mana_tx_qp *tx_qp;
+ 
+ 	/* Indirection Table for RX & TX. The values are queue indexes */
+-	u32 indir_table[MANA_INDIRECT_TABLE_SIZE];
++	u32 *indir_table;
++	u32 indir_table_sz;
+ 
+ 	/* Indirection table containing RxObject Handles */
+-	mana_handle_t rxobj_table[MANA_INDIRECT_TABLE_SIZE];
++	mana_handle_t *rxobj_table;
+ 
+ 	/*  Hash key used by the NIC */
+ 	u8 hashkey[MANA_HASH_KEY_SIZE];

@@ -1,0 +1,99 @@
+ceph: fix UAF in check_new_map() on session freed during unlock
+
+jira KERNEL-2068
+cve CVE-2026-89654
+Rebuild_History Non-Buildable kernel-4.18.0-553.199.1.el8_10
+commit-author Xiubo Li <xiubo.li@clyso.com>
+commit ee611a7509554c4ca1f54f6aefe592fb1df7ea70
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.199.1.el8_10/ee611a75.failed
+
+check_new_map() iterates mdsc->sessions[] and for each active session
+drops mdsc->mutex to perform per-session operations.  The forced-close
+path (rank removed from map) correctly takes a reference on s via
+ceph_get_mds_session() before releasing mdsc->mutex, but three other
+paths do not:
+
+  Path A (address changed):  mutex_unlock → mutex_lock(&s->s_mutex)
+  Path B (reconnect):        mutex_unlock → send_mds_reconnect(mdsc, s)
+  Path C (active transition): mutex_unlock → mutex_lock(&s->s_mutex)
+
+Without the extra reference, another thread can acquire mdsc->mutex
+during the unlock window, call __unregister_session() which drops the
+last reference on s, and free it.  The original thread then accesses
+freed memory via s->s_mutex.
+
+Fix by adding ceph_get_mds_session(s) before each mutex_unlock and
+ceph_put_mds_session(s) after the corresponding mutex_lock, matching
+the pattern already used in the forced-close path.
+
+Race timeline (Path A):
+
+  Thread A (check_new_map)             Thread B (another map update
+    holds mdsc->mutex                      or session teardown)
+  --------------------------           --------------------------
+  s = mdsc->sessions[i]
+  (refcount == 1, held only by
+   sessions[] array)
+
+  mutex_unlock(&mdsc->mutex)
+                               --->    acquires mdsc->mutex
+                                       __unregister_session(mdsc, s)
+                                         sessions[i] = NULL
+                                         ceph_put_mds_session(s)
+                                           refcount: 1 -> 0
+                                           kfree(s)  <--- freed!
+
+  mutex_lock(&s->s_mutex)
+  UAF on freed s->s_mutex
+
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Xiubo Li <xiubo.li@clyso.com>
+	Reviewed-by: Viacheslav Dubeyko <slava@dubeyko.com>
+	Signed-off-by: Ilya Dryomov <idryomov@gmail.com>
+(cherry picked from commit ee611a7509554c4ca1f54f6aefe592fb1df7ea70)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/ceph/mds_client.c
+diff --cc fs/ceph/mds_client.c
+index 368b391efeb8,d11c7eeaf0bf..000000000000
+--- a/fs/ceph/mds_client.c
++++ b/fs/ceph/mds_client.c
+@@@ -4459,10 -5907,18 +4461,17 @@@ static void check_new_map(struct ceph_m
+  		 */
+  		if (s->s_state == CEPH_MDS_SESSION_RESTARTING &&
+  		    newstate >= CEPH_MDS_STATE_RECONNECT) {
+++<<<<<<< HEAD
+++=======
++ 			int rc;
++ 
++ 			ceph_get_mds_session(s);
+++>>>>>>> ee611a750955 (ceph: fix UAF in check_new_map() on session freed during unlock)
+  			mutex_unlock(&mdsc->mutex);
+  			clear_bit(i, targets);
+ -			rc = send_mds_reconnect(mdsc, s);
+ -			if (rc)
+ -				pr_warn_client(cl,
+ -					       "mds%d reconnect failed: %d\n",
+ -					       i, rc);
+ +			send_mds_reconnect(mdsc, s);
+  			mutex_lock(&mdsc->mutex);
++ 			ceph_put_mds_session(s);
+  		}
+  
+  		/*
+@@@ -4472,8 -5928,10 +4481,9 @@@
+  		    newstate >= CEPH_MDS_STATE_ACTIVE) {
+  			if (oldstate != CEPH_MDS_STATE_CREATING &&
+  			    oldstate != CEPH_MDS_STATE_STARTING)
+ -				pr_info_client(cl, "mds%d recovery completed\n",
+ -					       s->s_mds);
+ +				pr_info("mds%d recovery completed\n", s->s_mds);
+  			kick_requests(mdsc, i);
++ 			ceph_get_mds_session(s);
+  			mutex_unlock(&mdsc->mutex);
+  			mutex_lock(&s->s_mutex);
+  			mutex_lock(&mdsc->mutex);
+* Unmerged path fs/ceph/mds_client.c

@@ -1,0 +1,237 @@
+RDMA/mana_ib: Use virtual address in dma regions for MRs
+
+jira KERNEL-2081
+Rebuild_History Non-Buildable kernel-4.18.0-553.200.1.el8_10
+commit-author Konstantin Taranov <kotaranov@microsoft.com>
+commit 2d5c00815778ec4f4e0a84e405e3e157b7815db1
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.200.1.el8_10/2d5c0081.failed
+
+Introduce mana_ib_create_dma_region() to create dma regions with iova
+for MRs. It allows creating MRs with any page offset. Previously,
+only page-aligned addresses worked.
+
+For dma regions that must have a zero dma offset (e.g., for queues),
+mana_ib_create_zero_offset_dma_region() is added.
+To get the zero offset, ib_umem_find_best_pgoff() is used with zero
+pgoff_bitmask.
+
+Fixes: 0266a177631d ("RDMA/mana_ib: Add a driver for Microsoft Azure Network Adapter")
+	Signed-off-by: Konstantin Taranov <kotaranov@microsoft.com>
+Link: https://lore.kernel.org/r/1709560361-26393-3-git-send-email-kotaranov@linux.microsoft.com
+	Reviewed-by: Zhu Yanjun <yanjun.zhu@linux.dev>
+	Signed-off-by: Leon Romanovsky <leon@kernel.org>
+(cherry picked from commit 2d5c00815778ec4f4e0a84e405e3e157b7815db1)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/infiniband/hw/mana/main.c
+#	drivers/infiniband/hw/mana/mana_ib.h
+diff --cc drivers/infiniband/hw/mana/main.c
+index 81307034d25c,71e33feee61b..000000000000
+--- a/drivers/infiniband/hw/mana/main.c
++++ b/drivers/infiniband/hw/mana/main.c
+@@@ -322,23 -314,14 +322,20 @@@ static int mana_ib_gd_create_dma_region
+  	size_t max_pgs_create_cmd;
+  	struct gdma_context *gc;
+  	size_t num_pages_total;
+++<<<<<<< HEAD
+ +	struct gdma_dev *mdev;
+ +	unsigned long page_sz;
+++=======
+++>>>>>>> 2d5c00815778 (RDMA/mana_ib: Use virtual address in dma regions for MRs)
+  	unsigned int tail = 0;
+  	u64 *page_addr_list;
+  	void *request_buf;
+ -	int err;
+ +	int err = 0;
+  
+ -	gc = mdev_to_gc(dev);
+ +	mdev = dev->gdma_dev;
+ +	gc = mdev->gdma_context;
+  	hwc = gc->hwc.driver_data;
+  
+- 	/* Hardware requires dma region to align to chosen page size */
+- 	page_sz = ib_umem_find_best_pgsz(umem, PAGE_SZ_BM, 0);
+- 	if (!page_sz) {
+- 		ibdev_dbg(&dev->ib_dev, "failed to find page size.\n");
+- 		return -ENOMEM;
+- 	}
+  	num_pages_total = ib_umem_num_dma_blocks(umem, page_sz);
+  
+  	max_pgs_create_cmd =
+@@@ -424,12 -407,39 +421,41 @@@ out
+  	return err;
+  }
+  
++ int mana_ib_create_dma_region(struct mana_ib_dev *dev, struct ib_umem *umem,
++ 			      mana_handle_t *gdma_region, u64 virt)
++ {
++ 	unsigned long page_sz;
++ 
++ 	page_sz = ib_umem_find_best_pgsz(umem, PAGE_SZ_BM, virt);
++ 	if (!page_sz) {
++ 		ibdev_dbg(&dev->ib_dev, "Failed to find page size.\n");
++ 		return -EINVAL;
++ 	}
++ 
++ 	return mana_ib_gd_create_dma_region(dev, umem, gdma_region, page_sz);
++ }
++ 
++ int mana_ib_create_zero_offset_dma_region(struct mana_ib_dev *dev, struct ib_umem *umem,
++ 					  mana_handle_t *gdma_region)
++ {
++ 	unsigned long page_sz;
++ 
++ 	/* Hardware requires dma region to align to chosen page size */
++ 	page_sz = ib_umem_find_best_pgoff(umem, PAGE_SZ_BM, 0);
++ 	if (!page_sz) {
++ 		ibdev_dbg(&dev->ib_dev, "Failed to find page size.\n");
++ 		return -EINVAL;
++ 	}
++ 
++ 	return mana_ib_gd_create_dma_region(dev, umem, gdma_region, page_sz);
++ }
++ 
+  int mana_ib_gd_destroy_dma_region(struct mana_ib_dev *dev, u64 gdma_region)
+  {
+ -	struct gdma_context *gc = mdev_to_gc(dev);
+ +	struct gdma_dev *mdev = dev->gdma_dev;
+ +	struct gdma_context *gc;
+  
+ +	gc = mdev->gdma_context;
+  	ibdev_dbg(&dev->ib_dev, "destroy dma region 0x%llx\n", gdma_region);
+  
+  	return mana_gd_destroy_dma_region(gc, gdma_region);
+diff --cc drivers/infiniband/hw/mana/mana_ib.h
+index 6bdc0f5498d5,f83390eebb7d..000000000000
+--- a/drivers/infiniband/hw/mana/mana_ib.h
++++ b/drivers/infiniband/hw/mana/mana_ib.h
+@@@ -142,8 -142,29 +142,34 @@@ struct mana_ib_query_adapter_caps_resp 
+  	u32 max_inline_data_size;
+  }; /* HW Data */
+  
+++<<<<<<< HEAD
+ +int mana_ib_gd_create_dma_region(struct mana_ib_dev *dev, struct ib_umem *umem,
+ +				 mana_handle_t *gdma_region);
+++=======
++ static inline struct gdma_context *mdev_to_gc(struct mana_ib_dev *mdev)
++ {
++ 	return mdev->gdma_dev->gdma_context;
++ }
++ 
++ static inline struct net_device *mana_ib_get_netdev(struct ib_device *ibdev, u32 port)
++ {
++ 	struct mana_ib_dev *mdev = container_of(ibdev, struct mana_ib_dev, ib_dev);
++ 	struct gdma_context *gc = mdev_to_gc(mdev);
++ 	struct mana_context *mc = gc->mana.driver_data;
++ 
++ 	if (port < 1 || port > mc->num_ports)
++ 		return NULL;
++ 	return mc->ports[port - 1];
++ }
++ 
++ int mana_ib_install_cq_cb(struct mana_ib_dev *mdev, struct mana_ib_cq *cq);
++ 
++ int mana_ib_create_zero_offset_dma_region(struct mana_ib_dev *dev, struct ib_umem *umem,
++ 					  mana_handle_t *gdma_region);
++ 
++ int mana_ib_create_dma_region(struct mana_ib_dev *dev, struct ib_umem *umem,
++ 			      mana_handle_t *gdma_region, u64 virt);
+++>>>>>>> 2d5c00815778 (RDMA/mana_ib: Use virtual address in dma regions for MRs)
+  
+  int mana_ib_gd_destroy_dma_region(struct mana_ib_dev *dev,
+  				  mana_handle_t gdma_region);
+diff --git a/drivers/infiniband/hw/mana/cq.c b/drivers/infiniband/hw/mana/cq.c
+index 2ebde168a58b..363b8499c362 100644
+--- a/drivers/infiniband/hw/mana/cq.c
++++ b/drivers/infiniband/hw/mana/cq.c
+@@ -48,7 +48,7 @@ int mana_ib_create_cq(struct ib_cq *ibcq, const struct ib_cq_init_attr *attr,
+ 		return err;
+ 	}
+ 
+-	err = mana_ib_gd_create_dma_region(mdev, cq->umem, &cq->gdma_region);
++	err = mana_ib_create_zero_offset_dma_region(mdev, cq->umem, &cq->gdma_region);
+ 	if (err) {
+ 		ibdev_dbg(ibdev,
+ 			  "Failed to create dma region for create cq, %d\n",
+@@ -57,7 +57,7 @@ int mana_ib_create_cq(struct ib_cq *ibcq, const struct ib_cq_init_attr *attr,
+ 	}
+ 
+ 	ibdev_dbg(ibdev,
+-		  "mana_ib_gd_create_dma_region ret %d gdma_region 0x%llx\n",
++		  "create_dma_region ret %d gdma_region 0x%llx\n",
+ 		  err, cq->gdma_region);
+ 
+ 	/*
+* Unmerged path drivers/infiniband/hw/mana/main.c
+* Unmerged path drivers/infiniband/hw/mana/mana_ib.h
+diff --git a/drivers/infiniband/hw/mana/mr.c b/drivers/infiniband/hw/mana/mr.c
+index 0890030dda57..216cf6d5df3e 100644
+--- a/drivers/infiniband/hw/mana/mr.c
++++ b/drivers/infiniband/hw/mana/mr.c
+@@ -134,7 +134,7 @@ struct ib_mr *mana_ib_reg_user_mr(struct ib_pd *ibpd, u64 start, u64 length,
+ 		goto err_free;
+ 	}
+ 
+-	err = mana_ib_gd_create_dma_region(dev, mr->umem, &dma_region_handle);
++	err = mana_ib_create_dma_region(dev, mr->umem, &dma_region_handle, iova);
+ 	if (err) {
+ 		ibdev_dbg(ibdev, "Failed create dma region for user-mr, %d\n",
+ 			  err);
+@@ -142,7 +142,7 @@ struct ib_mr *mana_ib_reg_user_mr(struct ib_pd *ibpd, u64 start, u64 length,
+ 	}
+ 
+ 	ibdev_dbg(ibdev,
+-		  "mana_ib_gd_create_dma_region ret %d gdma_region %llx\n", err,
++		  "create_dma_region ret %d gdma_region %llx\n", err,
+ 		  dma_region_handle);
+ 
+ 	mr_params.pd_handle = pd->pd_handle;
+diff --git a/drivers/infiniband/hw/mana/qp.c b/drivers/infiniband/hw/mana/qp.c
+index dadf0172087d..55034e1fd8bd 100644
+--- a/drivers/infiniband/hw/mana/qp.c
++++ b/drivers/infiniband/hw/mana/qp.c
+@@ -389,8 +389,8 @@ static int mana_ib_create_qp_raw(struct ib_qp *ibqp, struct ib_pd *ibpd,
+ 	}
+ 	qp->sq_umem = umem;
+ 
+-	err = mana_ib_gd_create_dma_region(mdev, qp->sq_umem,
+-					   &qp->sq_gdma_region);
++	err = mana_ib_create_zero_offset_dma_region(mdev, qp->sq_umem,
++						    &qp->sq_gdma_region);
+ 	if (err) {
+ 		ibdev_dbg(&mdev->ib_dev,
+ 			  "Failed to create dma region for create qp-raw, %d\n",
+@@ -399,7 +399,7 @@ static int mana_ib_create_qp_raw(struct ib_qp *ibqp, struct ib_pd *ibpd,
+ 	}
+ 
+ 	ibdev_dbg(&mdev->ib_dev,
+-		  "mana_ib_gd_create_dma_region ret %d gdma_region 0x%llx\n",
++		  "create_dma_region ret %d gdma_region 0x%llx\n",
+ 		  err, qp->sq_gdma_region);
+ 
+ 	/* Create a WQ on the same port handle used by the Ethernet */
+diff --git a/drivers/infiniband/hw/mana/wq.c b/drivers/infiniband/hw/mana/wq.c
+index 966c21c0a604..5ea0eed5931a 100644
+--- a/drivers/infiniband/hw/mana/wq.c
++++ b/drivers/infiniband/hw/mana/wq.c
+@@ -46,7 +46,7 @@ struct ib_wq *mana_ib_create_wq(struct ib_pd *pd,
+ 	wq->wq_buf_size = ucmd.wq_buf_size;
+ 	wq->rx_object = INVALID_MANA_HANDLE;
+ 
+-	err = mana_ib_gd_create_dma_region(mdev, wq->umem, &wq->gdma_region);
++	err = mana_ib_create_zero_offset_dma_region(mdev, wq->umem, &wq->gdma_region);
+ 	if (err) {
+ 		ibdev_dbg(&mdev->ib_dev,
+ 			  "Failed to create dma region for create wq, %d\n",
+@@ -55,7 +55,7 @@ struct ib_wq *mana_ib_create_wq(struct ib_pd *pd,
+ 	}
+ 
+ 	ibdev_dbg(&mdev->ib_dev,
+-		  "mana_ib_gd_create_dma_region ret %d gdma_region 0x%llx\n",
++		  "create_dma_region ret %d gdma_region 0x%llx\n",
+ 		  err, wq->gdma_region);
+ 
+ 	/* WQ ID is returned at wq_create time, doesn't know the value yet */

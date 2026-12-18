@@ -464,6 +464,7 @@ static long __bpf_get_stack(struct pt_regs *regs, struct task_struct *task,
 	else
 		init_nr = sysctl_perf_event_max_stack - num_elem;
 
+	preempt_disable();
 	if (trace_in)
 		trace = trace_in;
 	else if (kernel && task)
@@ -472,12 +473,16 @@ static long __bpf_get_stack(struct pt_regs *regs, struct task_struct *task,
 		trace = get_perf_callchain(regs, init_nr, kernel, user,
 					   sysctl_perf_event_max_stack,
 					   false, false);
-	if (unlikely(!trace))
+	if (unlikely(!trace)) {
+		preempt_enable();
 		goto err_fault;
+	}
 
 	trace_nr = trace->nr - init_nr;
-	if (trace_nr < skip)
+	if (trace_nr < skip) {
+		preempt_enable();
 		goto err_fault;
+	}
 
 	trace_nr -= skip;
 	trace_nr = (trace_nr <= num_elem) ? trace_nr : num_elem;
@@ -487,6 +492,8 @@ static long __bpf_get_stack(struct pt_regs *regs, struct task_struct *task,
 		stack_map_get_build_id_offset(buf, ips, trace_nr, user);
 	else
 		memcpy(buf, ips, copy_len);
+	/* trace should not be dereferenced after this point */
+	preempt_enable();
 
 	if (size > copy_len)
 		memset(buf + copy_len, 0, size - copy_len);
