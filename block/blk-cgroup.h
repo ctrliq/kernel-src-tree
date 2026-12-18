@@ -79,7 +79,7 @@ struct blkcg_gq {
 #endif
 	union {
 		struct work_struct	async_bio_work;
-		struct work_struct	free_work;
+		RH_KABI_DEPRECATE(struct work_struct, free_work)
 	};
 
 	atomic_t			use_delay;
@@ -89,6 +89,7 @@ struct blkcg_gq {
 	int				last_use;
 
 	struct rcu_head			rcu_head;
+	RH_KABI_EXTEND(struct work_struct	free_work)
 };
 
 struct blkcg {
