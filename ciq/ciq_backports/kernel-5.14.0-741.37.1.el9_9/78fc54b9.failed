@@ -1,0 +1,105 @@
+selinux: recheck intermediate backing files on mprotect()
+
+jira KERNEL-2076
+cve CVE-2026-98214
+Rebuild_History Non-Buildable kernel-5.14.0-741.37.1.el9_9
+commit-author Karl Mehltretter <kmehltretter@gmail.com>
+commit 78fc54b934bfb2c18aad8154c7302067146946f9
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.37.1.el9_9/78fc54b9.failed
+
+mprotect() can be used to bypass the SELinux checks that mmap() performs
+against the intermediate layers of a stacked filesystem.
+
+mmap() checks every backing layer as the request descends through the
+stack.  mprotect() only has the lowest backing file in vma->vm_file, so it
+rechecks the top-level user and the lowest mounter, but skips the mounters
+of every layer in between.  With two nested overlayfs mounts and a policy
+denying mounter_t -> middle_file_t:file { execute }, a direct
+mmap(PROT_EXEC) is denied:
+
+  avc:  denied  { execute } for  pid=71 comm="nested_exec"
+    path="/payload" dev="overlay" ino=9
+    scontext=user_u:base_r:mounter_t
+    tcontext=user_u:object_r:middle_file_t tclass=file permissive=0
+
+while mmap(PROT_NONE) followed by mprotect(PROT_EXEC) succeeds.
+
+Preserve each intermediate path, mounter SID and file-description SID in
+the backing-file security blob, copying the saved entries when another
+backing layer is opened.  Allocate the array only for nested backing files,
+and release it and the path references in the backing_file_free hook.
+
+During mprotect(), recheck fd { use } and the requested inode permissions
+for every saved mounter, and include the intermediate layers in the execmod
+checks.  Policy for nested stacking may then need to grant intermediate
+mounters what a direct mmap() already requires, and execmod on intermediate
+labels for binaries using text relocations.
+
+Tested on arm64 QEMU with a small BusyBox initramfs and a purpose-built
+SELinux policy, on a mainline tree containing
+commit f2381b546e7e ("fs: fix user path of nested backing files").
+
+	Cc: stable@vger.kernel.org
+Fixes: 82544d36b172 ("selinux: fix overlayfs mmap() and mprotect() access checks")
+Assisted-by: LLM
+	Signed-off-by: Karl Mehltretter <kmehltretter@gmail.com>
+	Reviewed-by: Stephen Smalley <stephen.smalley.work@gmail.com>
+[PM: subject tweak]
+	Signed-off-by: Paul Moore <paul@paul-moore.com>
+(cherry picked from commit 78fc54b934bfb2c18aad8154c7302067146946f9)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	security/selinux/hooks.c
+diff --cc security/selinux/hooks.c
+index 0ae0bd259e15,3f4a6ddee322..000000000000
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@@ -1643,19 -1697,7 +1658,23 @@@ static int inode_has_perm(const struct 
+  			  u32 perms,
+  			  struct common_audit_data *adp)
+  {
+++<<<<<<< HEAD
+ +	struct inode_security_struct *isec;
+ +	u32 sid;
+ +
+ +	validate_creds(cred);
+ +
+ +	if (unlikely(IS_PRIVATE(inode)))
+ +		return 0;
+ +
+ +	sid = cred_sid(cred);
+ +	isec = selinux_inode(inode);
+ +
+ +	return avc_has_perm(&selinux_state,
+ +			    sid, isec->sid, isec->sclass, perms, adp);
+++=======
++ 	return inode_sid_has_perm(cred_sid(cred), inode, perms, adp);
+++>>>>>>> 78fc54b934bf (selinux: recheck intermediate backing files on mprotect())
+  }
+  
+  /* Same as inode_has_perm, but pass explicit audit data containing
+* Unmerged path security/selinux/hooks.c
+diff --git a/security/selinux/include/objsec.h b/security/selinux/include/objsec.h
+index f4dad6243ed1..17a9a46c1056 100644
+--- a/security/selinux/include/objsec.h
++++ b/security/selinux/include/objsec.h
+@@ -60,8 +60,16 @@ struct file_security_struct {
+ 	u32 pseqno;		/* Policy seqno at the time of file open */
+ };
+ 
++struct backing_file_security_layer {
++	struct path path; /* this layer's real path */
++	u32 mounter_sid; /* SID of the mounter that opened it */
++	u32 fd_sid; /* SID of its open file description */
++};
++
+ struct backing_file_security_struct {
+ 	u32 uf_sid; /* top-level user file fsec->sid */
++	u32 layer_count; /* number of intermediate backing files */
++	struct backing_file_security_layer *layers;
+ };
+ 
+ struct superblock_security_struct {
