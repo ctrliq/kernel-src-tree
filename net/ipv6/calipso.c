@@ -1208,7 +1208,6 @@ static int calipso_req_setattr(struct request_sock *req,
 	struct ipv6_txoptions *txopts;
 	struct inet_request_sock *req_inet = inet_rsk(req);
 	struct ipv6_opt_hdr *old, *new;
-	struct sock *sk = sk_to_full_sk(req_to_sk(req));
 
 	if (req_inet->ipv6_opt && req_inet->ipv6_opt->hopopt)
 		old = req_inet->ipv6_opt->hopopt;
@@ -1246,7 +1245,6 @@ static void calipso_req_delattr(struct request_sock *req)
 	struct inet_request_sock *req_inet = inet_rsk(req);
 	struct ipv6_opt_hdr *new;
 	struct ipv6_txoptions *txopts;
-	struct sock *sk = sk_to_full_sk(req_to_sk(req));
 
 	if (!req_inet->ipv6_opt || !req_inet->ipv6_opt->hopopt)
 		return;
