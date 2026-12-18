@@ -1,0 +1,327 @@
+cipso: stop modifying live ip_options_rcu
+
+jira KERNEL-2081
+cve CVE-2026-139788
+Rebuild_History Non-Buildable kernel-4.18.0-553.200.1.el8_10
+commit-author Jann Horn <jannh@google.com>
+commit 1f2c5183fc0902892648f0453e38c0951cef3fec
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.200.1.el8_10/1f2c5183.failed
+
+cipso_v4_delopt() operates on the ip_options_rcu of a socket or a request
+socket, and tries to remove CIPSO options from the middle by moving all
+subsequent options.
+That's not allowed - ip_options_rcu can be read locklessly and must always
+be consistent. For example, ip_options_undo() reads trusted offsets and
+length values from the options buffer.
+Fix it by doing the modification in a copy.
+
+The core change is in cipso_v4_delopt(), the rest is ugly plumbing to
+propagate memory allocation failures.
+
+Triggering this bug requires that the system is configured to use CIPSO.
+(Setting up CIPSO requires privileges in init_user_ns.)
+
+Fixes: f6d8bd051c39 ("inet: add RCU protection to inet->opt")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Jann Horn <jannh@google.com>
+	Reviewed-by: Eric Dumazet <edumazet@kernel.org>
+	Acked-by: Paul Moore <paul@paul-moore.com>
+Link: https://patch.msgid.link/20261106-cipso-rcuopts-v1-1-31ae931d7a0f@google.com
+	Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 1f2c5183fc0902892648f0453e38c0951cef3fec)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	include/net/cipso_ipv4.h
+#	include/net/netlabel.h
+#	security/smack/smack_lsm.c
+diff --cc include/net/cipso_ipv4.h
+index 880adb2f2afd,b41672221797..000000000000
+--- a/include/net/cipso_ipv4.h
++++ b/include/net/cipso_ipv4.h
+@@@ -209,8 -183,9 +209,14 @@@ int cipso_v4_getattr(const unsigned cha
+  		     struct netlbl_lsm_secattr *secattr);
+  int cipso_v4_sock_setattr(struct sock *sk,
+  			  const struct cipso_v4_doi *doi_def,
+++<<<<<<< HEAD
+ +			  const struct netlbl_lsm_secattr *secattr);
+ +void cipso_v4_sock_delattr(struct sock *sk);
+++=======
++ 			  const struct netlbl_lsm_secattr *secattr,
++ 			  bool sk_locked);
++ int cipso_v4_sock_delattr(struct sock *sk);
+++>>>>>>> 1f2c5183fc09 (cipso: stop modifying live ip_options_rcu)
+  int cipso_v4_sock_getattr(struct sock *sk, struct netlbl_lsm_secattr *secattr);
+  int cipso_v4_req_setattr(struct request_sock *req,
+  			 const struct cipso_v4_doi *doi_def,
+diff --cc include/net/netlabel.h
+index 72d6435fc16c,f896b9d52ed1..000000000000
+--- a/include/net/netlabel.h
++++ b/include/net/netlabel.h
+@@@ -485,8 -475,9 +485,14 @@@ void netlbl_bitmap_setbit(unsigned cha
+  int netlbl_enabled(void);
+  int netlbl_sock_setattr(struct sock *sk,
+  			u16 family,
+++<<<<<<< HEAD
+ +			const struct netlbl_lsm_secattr *secattr);
+ +void netlbl_sock_delattr(struct sock *sk);
+++=======
++ 			const struct netlbl_lsm_secattr *secattr,
++ 			bool sk_locked);
++ int netlbl_sock_delattr(struct sock *sk);
+++>>>>>>> 1f2c5183fc09 (cipso: stop modifying live ip_options_rcu)
+  int netlbl_sock_getattr(struct sock *sk,
+  			struct netlbl_lsm_secattr *secattr);
+  int netlbl_conn_setattr(struct sock *sk,
+diff --cc security/smack/smack_lsm.c
+index 385d47dc67bc,3a4a33568297..000000000000
+--- a/security/smack/smack_lsm.c
++++ b/security/smack/smack_lsm.c
+@@@ -2506,7 -2651,35 +2506,39 @@@ static int smack_netlabel(struct sock *
+  }
+  
+  /**
+++<<<<<<< HEAD
+ + * smack_netlbel_send - Set the secattr on a socket and perform access checks
+++=======
++  * smack_netlbl_delete - Remove the secattr from a socket
++  * @sk: the socket
++  *
++  * Remove the outbound smack value from a socket
++  */
++ static int smack_netlbl_delete(struct sock *sk)
++ {
++ 	struct socket_smack *ssp = smack_sock(sk);
++ 	int rc;
++ 
++ 	/*
++ 	 * Take the label off the socket if one is set.
++ 	 */
++ 	if (ssp->smk_state != SMK_NETLBL_LABELED)
++ 		return 0;
++ 
++ 	local_bh_disable();
++ 	bh_lock_sock_nested(sk);
++ 	rc = netlbl_sock_delattr(sk);
++ 	bh_unlock_sock(sk);
++ 	local_bh_enable();
++ 	if (rc)
++ 		return rc;
++ 	ssp->smk_state = SMK_NETLBL_UNLABELED;
++ 	return 0;
++ }
++ 
++ /**
++  * smk_ipv4_check - Perform IPv4 host access checks
+++>>>>>>> 1f2c5183fc09 (cipso: stop modifying live ip_options_rcu)
+   * @sk: the socket
+   * @sap: the destination address
+   *
+@@@ -2540,15 -2711,15 +2572,23 @@@ static int smack_netlabel_send(struct s
+  		skp = ssp->smk_out;
+  		rc = smk_access(skp, hkp, MAY_WRITE, &ad);
+  		rc = smk_bu_note("IPv4 host check", skp, hkp, MAY_WRITE, rc);
+++<<<<<<< HEAD
+ +	} else {
+ +		sk_lbl = SMACK_CIPSO_SOCKET;
+ +		rc = 0;
+++=======
++ 		/*
++ 		 * Clear the socket netlabel if it's set.
++ 		 */
++ 		if (!rc)
++ 			rc = smack_netlbl_delete(sk);
+++>>>>>>> 1f2c5183fc09 (cipso: stop modifying live ip_options_rcu)
+  	}
+  	rcu_read_unlock();
+ +	if (rc != 0)
+ +		return rc;
+  
+ -	return rc;
+ +	return smack_netlabel(sk, sk_lbl);
+  }
+  
+  #if IS_ENABLED(CONFIG_IPV6)
+@@@ -4229,9 -4550,9 +4269,9 @@@ access_check
+  	rcu_read_unlock();
+  
+  	if (hskp == NULL)
+ -		rc = netlbl_req_setattr(req, &ssp->smk_out->smk_netlabel);
+ +		rc = netlbl_req_setattr(req, &skp->smk_netlabel);
+  	else
+- 		netlbl_req_delattr(req);
++ 		rc = netlbl_req_delattr(req);
+  
+  	return rc;
+  }
+* Unmerged path include/net/cipso_ipv4.h
+* Unmerged path include/net/netlabel.h
+diff --git a/net/ipv4/cipso_ipv4.c b/net/ipv4/cipso_ipv4.c
+index f00ac15e02c3..a83a442bdea1 100644
+--- a/net/ipv4/cipso_ipv4.c
++++ b/net/ipv4/cipso_ipv4.c
+@@ -2021,11 +2021,16 @@ static int cipso_v4_delopt(struct ip_options_rcu __rcu **opt_ptr)
+ 	if (!opt || opt->opt.cipso == 0)
+ 		return 0;
+ 	if (opt->opt.srr || opt->opt.rr || opt->opt.ts || opt->opt.router_alert) {
++		struct ip_options_rcu *old_opt = opt;
+ 		u8 cipso_len;
+ 		u8 cipso_off;
+ 		unsigned char *cipso_ptr;
+ 		int optlen_new;
+ 
++		/* ip_options_rcu must not be modified in place, use a copy */
++		opt = kmemdup(opt, sizeof(*opt) + opt->opt.optlen, GFP_ATOMIC);
++		if (!opt)
++			return -ENOMEM;
+ 		cipso_off = opt->opt.cipso - sizeof(struct iphdr);
+ 		cipso_ptr = &opt->opt.__data[cipso_off];
+ 		cipso_len = cipso_ptr[1];
+@@ -2053,6 +2058,8 @@ static int cipso_v4_delopt(struct ip_options_rcu __rcu **opt_ptr)
+ 
+ 		memset(&opt->opt.__data[optlen_new], IPOPT_END,
+ 		       opt->opt.optlen - optlen_new);
++		rcu_assign_pointer(*opt_ptr, opt);
++		kfree_rcu(old_opt, rcu);
+ 	} else {
+ 		/* only the cipso option was present on the socket so we can
+ 		 * remove the entire option struct */
+@@ -2072,7 +2079,7 @@ static int cipso_v4_delopt(struct ip_options_rcu __rcu **opt_ptr)
+  * Removes the CIPSO option from a socket, if present.
+  *
+  */
+-void cipso_v4_sock_delattr(struct sock *sk)
++int cipso_v4_sock_delattr(struct sock *sk)
+ {
+ 	struct inet_sock *sk_inet;
+ 	int hdr_delta;
+@@ -2085,6 +2092,7 @@ void cipso_v4_sock_delattr(struct sock *sk)
+ 		sk_conn->icsk_ext_hdr_len -= hdr_delta;
+ 		sk_conn->icsk_sync_mss(sk, sk_conn->icsk_pmtu_cookie);
+ 	}
++	return (hdr_delta < 0) ? hdr_delta : 0;
+ }
+ 
+ /**
+@@ -2095,9 +2103,11 @@ void cipso_v4_sock_delattr(struct sock *sk)
+  * Removes the CIPSO option from a request socket, if present.
+  *
+  */
+-void cipso_v4_req_delattr(struct request_sock *req)
++int cipso_v4_req_delattr(struct request_sock *req)
+ {
+-	cipso_v4_delopt(&inet_rsk(req)->ireq_opt);
++	int hdr_delta = cipso_v4_delopt(&inet_rsk(req)->ireq_opt);
++
++	return (hdr_delta < 0) ? hdr_delta : 0;
+ }
+ 
+ /**
+diff --git a/net/netlabel/netlabel_kapi.c b/net/netlabel/netlabel_kapi.c
+index e8af2cc0a322..ccbf35b46c65 100644
+--- a/net/netlabel/netlabel_kapi.c
++++ b/net/netlabel/netlabel_kapi.c
+@@ -1056,18 +1056,18 @@ int netlbl_sock_setattr(struct sock *sk,
+  * ensuring that @sk is locked.
+  *
+  */
+-void netlbl_sock_delattr(struct sock *sk)
++int netlbl_sock_delattr(struct sock *sk)
+ {
+ 	switch (sk->sk_family) {
+ 	case AF_INET:
+-		cipso_v4_sock_delattr(sk);
+-		break;
++		return cipso_v4_sock_delattr(sk);
+ #if IS_ENABLED(CONFIG_IPV6)
+ 	case AF_INET6:
+ 		calipso_sock_delattr(sk);
+ 		break;
+ #endif /* IPv6 */
+ 	}
++	return 0;
+ }
+ 
+ /**
+@@ -1144,8 +1144,7 @@ int netlbl_conn_setattr(struct sock *sk,
+ 		case NETLBL_NLTYPE_UNLABELED:
+ 			/* just delete the protocols we support for right now
+ 			 * but we could remove other protocols if needed */
+-			netlbl_sock_delattr(sk);
+-			ret_val = 0;
++			ret_val = netlbl_sock_delattr(sk);
+ 			break;
+ 		default:
+ 			ret_val = -ENOENT;
+@@ -1168,8 +1167,7 @@ int netlbl_conn_setattr(struct sock *sk,
+ 		case NETLBL_NLTYPE_UNLABELED:
+ 			/* just delete the protocols we support for right now
+ 			 * but we could remove other protocols if needed */
+-			netlbl_sock_delattr(sk);
+-			ret_val = 0;
++			ret_val = netlbl_sock_delattr(sk);
+ 			break;
+ 		default:
+ 			ret_val = -ENOENT;
+@@ -1217,8 +1215,7 @@ int netlbl_req_setattr(struct request_sock *req,
+ 						       entry->cipso, secattr);
+ 			break;
+ 		case NETLBL_NLTYPE_UNLABELED:
+-			netlbl_req_delattr(req);
+-			ret_val = 0;
++			ret_val = netlbl_req_delattr(req);
+ 			break;
+ 		default:
+ 			ret_val = -ENOENT;
+@@ -1238,8 +1235,7 @@ int netlbl_req_setattr(struct request_sock *req,
+ 						      entry->calipso, secattr);
+ 			break;
+ 		case NETLBL_NLTYPE_UNLABELED:
+-			netlbl_req_delattr(req);
+-			ret_val = 0;
++			ret_val = netlbl_req_delattr(req);
+ 			break;
+ 		default:
+ 			ret_val = -ENOENT;
+@@ -1263,18 +1259,18 @@ int netlbl_req_setattr(struct request_sock *req,
+ * Remove all the NetLabel labeling from @req.
+ *
+ */
+-void netlbl_req_delattr(struct request_sock *req)
++int netlbl_req_delattr(struct request_sock *req)
+ {
+ 	switch (req->rsk_ops->family) {
+ 	case AF_INET:
+-		cipso_v4_req_delattr(req);
+-		break;
++		return cipso_v4_req_delattr(req);
+ #if IS_ENABLED(CONFIG_IPV6)
+ 	case AF_INET6:
+ 		calipso_req_delattr(req);
+ 		break;
+ #endif /* IPv6 */
+ 	}
++	return 0;
+ }
+ 
+ /**
+diff --git a/security/selinux/netlabel.c b/security/selinux/netlabel.c
+index 74a8fedf7c60..0b944e3f9a47 100644
+--- a/security/selinux/netlabel.c
++++ b/security/selinux/netlabel.c
+@@ -566,9 +566,10 @@ static int selinux_netlbl_socket_connect_helper(struct sock *sk,
+ 	 * is set to AF_UNSPEC, if that is what is happening we want to reset
+ 	 * the socket */
+ 	if (addr->sa_family == AF_UNSPEC) {
+-		netlbl_sock_delattr(sk);
++		rc = netlbl_sock_delattr(sk);
++		if (rc)
++			return rc;
+ 		sksec->nlbl_state = NLBL_REQSKB;
+-		rc = 0;
+ 		return rc;
+ 	}
+ 	secattr = selinux_netlbl_sock_genattr(sk);
+* Unmerged path security/smack/smack_lsm.c
