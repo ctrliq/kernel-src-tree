@@ -2493,7 +2493,7 @@ static int smack_netlabel(struct sock *sk, int labeled)
 
 	if (ssp->smk_out == smack_net_ambient ||
 	    labeled == SMACK_UNLABELED_SOCKET)
-		netlbl_sock_delattr(sk);
+		rc = netlbl_sock_delattr(sk);
 	else {
 		skp = ssp->smk_out;
 		rc = netlbl_sock_setattr(sk, sk->sk_family, &skp->smk_netlabel);
@@ -4231,7 +4231,7 @@ access_check:
 	if (hskp == NULL)
 		rc = netlbl_req_setattr(req, &skp->smk_netlabel);
 	else
-		netlbl_req_delattr(req);
+		rc = netlbl_req_delattr(req);
 
 	return rc;
 }
