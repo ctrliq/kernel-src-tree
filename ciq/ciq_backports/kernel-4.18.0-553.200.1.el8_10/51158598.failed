@@ -1,0 +1,102 @@
+drm/nouveau: unsubscribe the channel-kill event before the fence context
+
+jira KERNEL-2081
+cve CVE-2026-89803
+Rebuild_History Non-Buildable kernel-4.18.0-553.200.1.el8_10
+commit-author Marek Czernohous <marek@czernohous.de>
+commit 511585987d27d8cb668acebd399fc4deda23404c
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.200.1.el8_10/51158598.failed
+
+nouveau_channel_del() tears the fence context down first and only drops
+the channel-kill subscription later, in the middle of the nvif object
+teardown:
+
+	if (chan->fence)
+		nouveau_fence(chan->cli->drm)->context_del(chan);
+	...
+	nvif_object_dtor(&chan->vram);
+	nvif_event_dtor(&chan->kill);
+
+The subscribed handler is nouveau_channel_killed(), which calls
+nouveau_channel_kill() and from there nouveau_fence_context_kill() on
+chan->fence. A kill event delivered in that window takes fctx->lock and
+walks fctx->pending on a fence context that context_del() has already
+freed.
+
+Nothing reaches this below Fermi today, because the subscription is
+gated on FERMI_CHANNEL_GPFIFO and nothing kills a channel there. On
+Fermi and newer the window is real but narrow, since a kill has to land
+exactly while the channel is being destroyed. That is reason enough on
+its own, which is why this carries a Fixes: tag. The last patch in this
+series subscribes Tesla channels as well; nothing kills those today, so
+it does not widen the exposure now, but it is the groundwork for a
+recovery path that would, and the ordering is better fixed before that
+lands than alongside it.
+
+Drop the subscription before anything it depends on is torn down.
+
+Fixes: ea13e5abf807 ("drm/nouveau: signal pending fences when channel has been killed")
+	Cc: stable@vger.kernel.org
+Assisted-by: Claude:claude-opus-5
+	Signed-off-by: Marek Czernohous <marek@czernohous.de>
+Fixes: ea13e5abf807 ("drm/nouveau: signal pending fences when channel has been killed")
+	Reviewed-by: Lyude Paul <lyude@redhat.com>
+	Signed-off-by: Lyude Paul <lyude@redhat.com>
+Link: https://patch.msgid.link/20260812231330.705425-2-mczernohous@gmail.com
+(cherry picked from commit 511585987d27d8cb668acebd399fc4deda23404c)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/gpu/drm/nouveau/nouveau_chan.c
+diff --cc drivers/gpu/drm/nouveau/nouveau_chan.c
+index 3dfbc374478e,f142f6310596..000000000000
+--- a/drivers/gpu/drm/nouveau/nouveau_chan.c
++++ b/drivers/gpu/drm/nouveau/nouveau_chan.c
+@@@ -82,27 -90,31 +82,39 @@@ nouveau_channel_del(struct nouveau_chan
+  {
+  	struct nouveau_channel *chan = *pchan;
+  	if (chan) {
+++<<<<<<< HEAD
+ +		struct nouveau_cli *cli = (void *)chan->user.client;
+++=======
++ 		/*
++ 		 * Drop the kill-event subscription first.  Its handler
++ 		 * dereferences chan->fence, which the fence context teardown
++ 		 * below frees, so leaving it armed across the teardown leaves
++ 		 * a window for a use-after-free.
++ 		 */
++ 		nvif_event_dtor(&chan->kill);
++ 
++ 		if (chan->fence)
++ 			nouveau_fence(chan->cli->drm)->context_del(chan);
+++>>>>>>> 511585987d27 (drm/nouveau: unsubscribe the channel-kill event before the fence context)
+ +
+ +		if (chan->fence)
+ +			nouveau_fence(chan->drm)->context_del(chan);
+  
+ -		if (nvif_object_constructed(&chan->user))
+ +		if (cli)
+  			nouveau_svmm_part(chan->vmm->svmm, chan->inst);
+  
+  		nvif_object_dtor(&chan->blit);
+  		nvif_object_dtor(&chan->nvsw);
+  		nvif_object_dtor(&chan->gart);
+  		nvif_object_dtor(&chan->vram);
+- 		nvif_event_dtor(&chan->kill);
+  		nvif_object_dtor(&chan->user);
+  		nvif_mem_dtor(&chan->mem_userd);
+ -		nouveau_vma_del(&chan->sema.vma);
+ -		nouveau_bo_unpin_del(&chan->sema.bo);
+  		nvif_object_dtor(&chan->push.ctxdma);
+  		nouveau_vma_del(&chan->push.vma);
+ -		nouveau_bo_unpin_del(&chan->push.buffer);
+ +		nouveau_bo_unmap(chan->push.buffer);
+ +		if (chan->push.buffer && chan->push.buffer->bo.pin_count)
+ +			nouveau_bo_unpin(chan->push.buffer);
+ +		nouveau_bo_ref(NULL, &chan->push.buffer);
+  		kfree(chan);
+  	}
+  	*pchan = NULL;
+* Unmerged path drivers/gpu/drm/nouveau/nouveau_chan.c
