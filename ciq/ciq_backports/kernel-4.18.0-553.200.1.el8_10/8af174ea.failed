@@ -1,0 +1,108 @@
+net: mana: Fix race of mana_hwc_post_rx_wqe and new hwc response
+
+jira KERNEL-2081
+Rebuild_History Non-Buildable kernel-4.18.0-553.200.1.el8_10
+commit-author Haiyang Zhang <haiyangz@microsoft.com>
+commit 8af174ea863c72f25ce31cee3baad8a301c0cf0f
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.200.1.el8_10/8af174ea.failed
+
+The mana_hwc_rx_event_handler() / mana_hwc_handle_resp() calls
+complete(&ctx->comp_event) before posting the wqe back. It's
+possible that other callers, like mana_create_txq(), start the
+next round of mana_hwc_send_request() before the posting of wqe.
+And if the HW is fast enough to respond, it can hit no_wqe error
+on the HW channel, then the response message is lost. The mana
+driver may fail to create queues and open, because of waiting for
+the HW response and timed out.
+Sample dmesg:
+[  528.610840] mana 39d4:00:02.0: HWC: Request timed out!
+[  528.614452] mana 39d4:00:02.0: Failed to send mana message: -110, 0x0
+[  528.618326] mana 39d4:00:02.0 enP14804s2: Failed to create WQ object: -110
+
+To fix it, move posting of rx wqe before complete(&ctx->comp_event).
+
+	Cc: stable@vger.kernel.org
+Fixes: ca9c54d2d6a5 ("net: mana: Add a driver for Microsoft Azure Network Adapter (MANA)")
+	Signed-off-by: Haiyang Zhang <haiyangz@microsoft.com>
+	Reviewed-by: Long Li <longli@microsoft.com>
+	Signed-off-by: David S. Miller <davem@davemloft.net>
+(cherry picked from commit 8af174ea863c72f25ce31cee3baad8a301c0cf0f)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/net/ethernet/microsoft/mana/hw_channel.c
+diff --cc drivers/net/ethernet/microsoft/mana/hw_channel.c
+index 2db4c1ab80af,a00f915c5188..000000000000
+--- a/drivers/net/ethernet/microsoft/mana/hw_channel.c
++++ b/drivers/net/ethernet/microsoft/mana/hw_channel.c
+@@@ -51,30 -52,6 +51,33 @@@ static int mana_hwc_verify_resp_msg(con
+  	return 0;
+  }
+  
+++<<<<<<< HEAD
+ +static void mana_hwc_handle_resp(struct hw_channel_context *hwc, u32 resp_len,
+ +				 const struct gdma_resp_hdr *resp_msg, u16 msg_id)
+ +{
+ +	struct hwc_caller_ctx *ctx;
+ +	int err;
+ +
+ +	if (!test_bit(msg_id, hwc->inflight_msg_res.map)) {
+ +		dev_err(hwc->dev, "hwc_rx: invalid msg_id = %u\n", msg_id);
+ +		return;
+ +	}
+ +
+ +	ctx = hwc->caller_ctx + msg_id;
+ +	err = mana_hwc_verify_resp_msg(ctx, resp_msg, resp_len);
+ +	if (err)
+ +		goto out;
+ +
+ +	ctx->status_code = resp_msg->status;
+ +
+ +	memcpy(ctx->output_buf, resp_msg, resp_len);
+ +out:
+ +	ctx->error = err;
+ +	complete(&ctx->comp_event);
+ +}
+ +
+++=======
+++>>>>>>> 8af174ea863c (net: mana: Fix race of mana_hwc_post_rx_wqe and new hwc response)
+  static int mana_hwc_post_rx_wqe(const struct hwc_wq *hwc_rxq,
+  				struct hwc_work_request *req)
+  {
+@@@ -224,12 -234,6 +261,13 @@@ static void mana_hwc_rx_event_handler(v
+  	rq_base_addr = hwc_rxq->msg_buf->mem_info.dma_handle;
+  	rx_req_idx = (sge->address - rq_base_addr) / hwc->max_req_msg_size;
+  
+ +	if (rx_req_idx >= hwc_rxq->msg_buf->num_reqs) {
+ +		dev_err(hwc->dev, "HWC RX: wrong rx_req_idx=%llu, num_reqs=%u\n",
+ +			rx_req_idx, hwc_rxq->msg_buf->num_reqs);
+ +		return;
+ +	}
+ +
+++<<<<<<< HEAD
+  	rx_req = &hwc_rxq->msg_buf->reqs[rx_req_idx];
+  	resp = (struct gdma_resp_hdr *)rx_req->buf_va;
+  
+@@@ -243,14 -243,12 +281,15 @@@
+  		return;
+  	}
+  
+ +	mana_hwc_handle_resp(hwc, rx_oob->tx_oob_data_size, resp, msg_id);
+++=======
++ 	mana_hwc_handle_resp(hwc, rx_oob->tx_oob_data_size, rx_req);
+++>>>>>>> 8af174ea863c (net: mana: Fix race of mana_hwc_post_rx_wqe and new hwc response)
+  
+- 	/* Do no longer use 'resp', because the buffer is posted to the HW
+- 	 * in the below mana_hwc_post_rx_wqe().
++ 	/* Can no longer use 'resp', because the buffer is posted to the HW
++ 	 * in mana_hwc_handle_resp() above.
+  	 */
+  	resp = NULL;
+- 
+- 	mana_hwc_post_rx_wqe(hwc_rxq, rx_req);
+  }
+  
+  static void mana_hwc_tx_event_handler(void *ctx, u32 gdma_txq_id,
+* Unmerged path drivers/net/ethernet/microsoft/mana/hw_channel.c
