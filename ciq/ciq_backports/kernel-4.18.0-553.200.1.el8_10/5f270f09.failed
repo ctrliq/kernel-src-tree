@@ -1,0 +1,106 @@
+smb: client: fix rlist race and missing initialization
+
+jira KERNEL-2081
+cve CVE-2026-98174
+Rebuild_History Non-Buildable kernel-4.18.0-553.200.1.el8_10
+commit-author Paulo Alcantara <pc@manguebit.org>
+commit 5f270f091256da1338c3631083e15d7f83cc05e1
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.200.1.el8_10/5f270f09.failed
+
+TCP_Server_Info.rlist is allocated via kzalloc which zeros both ->next
+and ->prev to NULL instead of pointing to itself, making list_empty()
+always return false and list_add() dereference a NULL ->prev pointer.
+
+Also, cifs_signal_cifsd_for_reconnect() can be called concurrently
+from multiple cifsd threads, allowing the same server's rlist node to
+be added twice into the local list, corrupting it.
+
+Closes: https://sashiko.dev/#/patchset/20260911204446.1719356-1-pc%40manguebit.org
+Fixes: df0e03a4fb94 ("smb: client: fix potential deadlock when reconnecting channels")
+	Reviewed-by: Namjae Jeon <linkinjeon@kernel.org>
+	Signed-off-by: Paulo Alcantara <pc@manguebit.org>
+	Cc: David Howells <dhowells@redhat.com>
+	Cc: Shyam Prasad N <sprasad@microsoft.com>
+	Cc: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+	Cc: Tom Talpey <tom@talpey.com>
+	Cc: Bharath SM <bharathsm@microsoft.com>
+	Cc: Namjae Jeon <linkinjeon@kernel.org>
+	Cc: stable@vger.kernel.org
+(cherry picked from commit 5f270f091256da1338c3631083e15d7f83cc05e1)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/cifs/connect.c
+diff --cc fs/cifs/connect.c
+index f22a18cf3139,4bd9f9fb93bb..000000000000
+--- a/fs/cifs/connect.c
++++ b/fs/cifs/connect.c
+@@@ -151,37 -159,43 +151,63 @@@ cifs_signal_cifsd_for_reconnect(struct 
+  		return;
+  	}
+  
+ -	if (SERVER_IS_CHAN(server))
+ +	if (CIFS_SERVER_IS_CHAN(server))
+  		server = server->primary_server;
+++<<<<<<< HEAD:fs/cifs/connect.c
+ +	spin_lock(&cifs_tcp_ses_lock);
+ +	set_need_reco(server);
+ +	list_for_each_entry(ses, &server->smb_ses_list, smb_ses_list) {
+ +		spin_lock(&ses->ses_lock);
+ +		if (ses->ses_status == SES_EXITING) {
+++=======
++ 	scoped_guard(spinlock, &cifs_tcp_ses_lock) {
++ 		set_need_reco(server);
++ 		list_for_each_entry(ses, &server->smb_ses_list, smb_ses_list) {
++ 			spin_lock(&ses->ses_lock);
++ 			if (ses->ses_status == SES_EXITING) {
++ 				spin_unlock(&ses->ses_lock);
++ 				continue;
++ 			}
++ 			spin_lock(&ses->chan_lock);
++ 			for (i = 1; i < ses->chan_count; i++) {
++ 				nserver = ses->chans[i].server;
++ 				if (!nserver)
++ 					continue;
++ 				if (!list_empty(&nserver->rlist))
++ 					continue;
++ 				nserver->srv_count++;
++ 				list_add(&nserver->rlist, &reco);
++ 			}
++ 			spin_unlock(&ses->chan_lock);
+++>>>>>>> 5f270f091256 (smb: client: fix rlist race and missing initialization):fs/smb/client/connect.c
+  			spin_unlock(&ses->ses_lock);
+ +			continue;
+ +		}
+ +		spin_lock(&ses->chan_lock);
+ +		for (i = 1; i < ses->chan_count; i++) {
+ +			nserver = ses->chans[i].server;
+ +			if (!nserver)
+ +				continue;
+ +			nserver->srv_count++;
+ +			list_add(&nserver->rlist, &reco);
+  		}
+ +		spin_unlock(&ses->chan_lock);
+ +		spin_unlock(&ses->ses_lock);
+  	}
+ +	spin_unlock(&cifs_tcp_ses_lock);
+  
++ 	spin_lock(&cifs_tcp_ses_lock);
+  	list_for_each_entry_safe(server, nserver, &reco, rlist) {
+  		list_del_init(&server->rlist);
+  		set_need_reco(server);
++ 		spin_unlock(&cifs_tcp_ses_lock);
+  		cifs_put_tcp_session(server, 0);
++ 		spin_lock(&cifs_tcp_ses_lock);
+  	}
++ 	spin_unlock(&cifs_tcp_ses_lock);
+  }
+  
+ -/*
+ +/**
+   * Mark all sessions and tcons for reconnect.
+   * IMPORTANT: make sure that this gets called only from
+   * cifsd thread. For any other thread, use
+* Unmerged path fs/cifs/connect.c
