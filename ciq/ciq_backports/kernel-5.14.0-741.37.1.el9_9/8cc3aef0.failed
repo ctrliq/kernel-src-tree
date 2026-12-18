@@ -1,0 +1,243 @@
+tcp: Do not allow buggy transitions between ehash and lhash2.
+
+jira KERNEL-2076
+cve CVE-2026-143204
+Rebuild_History Non-Buildable kernel-5.14.0-741.37.1.el9_9
+commit-author Kuniyuki Iwashima <kuniyu@google.com>
+commit 8cc3aef0cb198049805ecc061a2cc7b79b0ae43e
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.37.1.el9_9/8cc3aef0.failed
+
+The following state transitions have long been a playground for
+syzbot, and recently AI joined in, reporting a lot more bugs.
+
+  * listen() + shutdown() + connect()
+  * connect() + connect(AF_UNSPEC) + listen()
+
+All the fix attempts would add more code to the fast path, which
+is not worth it.
+
+Instead of playing whack-a-mole with these edge-case bugs,
+let's disallow these transitions.
+
+Note that unhashed_state is placed in the 4-byte hole after
+icsk_pmtu_cookie.
+
+  $ pahole -C inet_connection_sock vmlinux
+  struct inet_connection_sock {
+  ...
+	__u32                      icsk_pmtu_cookie;     /*  1208     4 */
+	unsigned char              unhashed_state;       /*  1212     1 */
+
+	/* XXX 3 bytes hole, try to pack */
+
+	Reported-by: Kyle Zeng <kylebot@openai.com>
+Closes: https://lore.kernel.org/netdev/20260731140512.566464-1-david.lee@trailofbits.com/
+	Reported-by: Michal Luczaj <mhal@rbox.co>
+Closes: https://lore.kernel.org/netdev/20260803-sockmap-lookup-tcp-leak-v2-0-306e025bfe66@rbox.co/
+	Reported-by: Hyunwoo Kim <imv4bel@gmail.com>
+Closes: https://lore.kernel.org/netdev/20260824033331.1084971-1-imv4bel@gmail.com/
+	Signed-off-by: Kuniyuki Iwashima <kuniyu@google.com>
+Link: https://patch.msgid.link/20260904033543.2635540-2-kuniyu@google.com
+	Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 8cc3aef0cb198049805ecc061a2cc7b79b0ae43e)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	net/ipv4/inet_connection_sock.c
+#	net/ipv4/inet_hashtables.c
+diff --cc net/ipv4/inet_connection_sock.c
+index 48d8668a6185,560ca861b6d0..000000000000
+--- a/net/ipv4/inet_connection_sock.c
++++ b/net/ipv4/inet_connection_sock.c
+@@@ -1002,41 -1206,62 +1002,65 @@@ struct sock *inet_csk_clone_lock(const 
+  				 const gfp_t priority)
+  {
+  	struct sock *newsk = sk_clone_lock(sk, priority);
+ -	struct inet_connection_sock *newicsk;
+ -	const struct inet_request_sock *ireq;
+ -	struct inet_sock *newinet;
+  
+ -	if (!newsk)
+ -		return NULL;
+ +	if (newsk) {
+ +		struct inet_connection_sock *newicsk = inet_csk(newsk);
+  
+ -	newicsk = inet_csk(newsk);
+ -	newinet = inet_sk(newsk);
+ -	ireq = inet_rsk(req);
+ +		inet_sk_set_state(newsk, TCP_SYN_RECV);
+ +		newicsk->icsk_bind_hash = NULL;
+  
+ -	newicsk->icsk_bind_hash = NULL;
+ -	newicsk->icsk_bind2_hash = NULL;
+ +		inet_sk(newsk)->inet_dport = inet_rsk(req)->ir_rmt_port;
+ +		inet_sk(newsk)->inet_num = inet_rsk(req)->ir_num;
+ +		inet_sk(newsk)->inet_sport = htons(inet_rsk(req)->ir_num);
+  
+ -	newinet->inet_dport = ireq->ir_rmt_port;
+ -	newinet->inet_num = ireq->ir_num;
+ -	newinet->inet_sport = htons(ireq->ir_num);
+ +		/* listeners have SOCK_RCU_FREE, not the children */
+ +		sock_reset_flag(newsk, SOCK_RCU_FREE);
+  
+ -	newsk->sk_bound_dev_if = ireq->ir_iif;
+ +		inet_sk(newsk)->mc_list = NULL;
+  
+ -	newsk->sk_daddr = ireq->ir_rmt_addr;
+ -	newsk->sk_rcv_saddr = ireq->ir_loc_addr;
+ -	newinet->inet_saddr = ireq->ir_loc_addr;
+ +		newsk->sk_mark = inet_rsk(req)->ir_mark;
+ +		atomic64_set(&newsk->sk_cookie,
+ +			     atomic64_read(&inet_rsk(req)->ir_cookie));
+  
+ -#if IS_ENABLED(CONFIG_IPV6)
+ -	newsk->sk_v6_daddr = ireq->ir_v6_rmt_addr;
+ -	newsk->sk_v6_rcv_saddr = ireq->ir_v6_loc_addr;
+ -#endif
+ +		newicsk->icsk_retransmits = 0;
+ +		newicsk->icsk_backoff	  = 0;
+ +		newicsk->icsk_probes_out  = 0;
+ +		newicsk->icsk_probes_tstamp = 0;
+  
+ -	/* listeners have SOCK_RCU_FREE, not the children */
+ -	sock_reset_flag(newsk, SOCK_RCU_FREE);
+ +		/* Deinitialize accept_queue to trap illegal accesses. */
+ +		memset(&newicsk->icsk_accept_queue, 0, sizeof(newicsk->icsk_accept_queue));
+  
+++<<<<<<< HEAD
+ +		inet_clone_ulp(req, newsk, priority);
+++=======
++ 	inet_sk(newsk)->mc_list = NULL;
++ 
++ 	newsk->sk_mark = inet_rsk(req)->ir_mark;
++ 	atomic64_set(&newsk->sk_cookie,
++ 		     atomic64_read(&inet_rsk(req)->ir_cookie));
++ 
++ 	newicsk->icsk_retransmits = 0;
++ 	newicsk->icsk_backoff	  = 0;
++ 	newicsk->icsk_probes_out  = 0;
++ 	newicsk->icsk_probes_tstamp = 0;
++ 
++ 	/* Deinitialize accept_queue to trap illegal accesses. */
++ 	memset(&newicsk->icsk_accept_queue, 0,
++ 	       sizeof(newicsk->icsk_accept_queue));
++ 
++ 	newicsk->unhashed_state = 0;
++ 	inet_sk_set_state(newsk, TCP_SYN_RECV);
++ 
++ 	inet_clone_ulp(req, newsk, priority);
++ 
++ 	security_inet_csk_clone(newsk, req);
+++>>>>>>> 8cc3aef0cb19 (tcp: Do not allow buggy transitions between ehash and lhash2.)
+  
+ +		security_inet_csk_clone(newsk, req);
+ +	}
+  	return newsk;
+  }
+ +EXPORT_SYMBOL_GPL(inet_csk_clone_lock);
+  
+  /*
+   * At this point, there should be no process reference to this
+diff --cc net/ipv4/inet_hashtables.c
+index 49b646fa54dc,5abcb0debb27..000000000000
+--- a/net/ipv4/inet_hashtables.c
++++ b/net/ipv4/inet_hashtables.c
+@@@ -601,7 -795,19 +601,12 @@@ int __inet_hash(struct sock *sk, struc
+  		local_bh_enable();
+  		return 0;
+  	}
+ -
+ -#if IS_ENABLED(CONFIG_IPV6)
+ -	if (sk->sk_family == AF_INET6)
+ -		inet6_init_ehash_secret();
+ -#endif
+ -	inet_init_ehash_secret();
+ -
+  	WARN_ON(!sk_unhashed(sk));
++ 
++ 	if (unlikely(inet_csk(sk)->unhashed_state &&
++ 		     inet_csk(sk)->unhashed_state != TCP_LISTEN))
++ 		return -EINVAL;
++ 
+  	ilb2 = inet_lhash2_bucket_sk(hashinfo, sk);
+  
+  	spin_lock(&ilb2->lock);
+@@@ -642,6 -836,10 +647,13 @@@ void inet_unhash(struct sock *sk
+  	if (sk_unhashed(sk))
+  		return;
+  
+++<<<<<<< HEAD
+++=======
++ 	sock_rps_delete_flow(sk);
++ 
++ 	inet_csk(sk)->unhashed_state = sk->sk_state;
++ 
+++>>>>>>> 8cc3aef0cb19 (tcp: Do not allow buggy transitions between ehash and lhash2.)
+  	if (sk->sk_state == TCP_LISTEN) {
+  		struct inet_listen_hashbucket *ilb2;
+  
+@@@ -691,33 -1047,32 +703,36 @@@ static u32 *table_perturb
+  
+  int __inet_hash_connect(struct inet_timewait_death_row *death_row,
+  		struct sock *sk, u64 port_offset,
+ -		u32 hash_port0,
+  		int (*check_established)(struct inet_timewait_death_row *,
+ -			struct sock *, __u16, struct inet_timewait_sock **,
+ -			bool rcu_lookup, u32 hash))
+ +			struct sock *, __u16, struct inet_timewait_sock **))
+  {
+  	struct inet_hashinfo *hinfo = death_row->hashinfo;
+ -	struct inet_bind_hashbucket *head, *head2;
+  	struct inet_timewait_sock *tw = NULL;
+ +	struct inet_bind_hashbucket *head;
+  	int port = inet_sk(sk)->inet_num;
+  	struct net *net = sock_net(sk);
+ -	struct inet_bind2_bucket *tb2;
+  	struct inet_bind_bucket *tb;
+ -	int step, scan_step, l3mdev;
+ -	u32 index, max_rand_step;
+ -	bool tb_created = false;
+  	u32 remaining, offset;
+  	int ret, i, low, high;
+ -	bool local_ports;
+ +	int l3mdev;
+ +	u32 index;
+  
++ 	if (unlikely(inet_csk(sk)->unhashed_state == TCP_LISTEN))
++ 		return -EINVAL;
++ 
+  	if (port) {
+ -		local_bh_disable();
+ -		ret = check_established(death_row, sk, port, NULL, false,
+ -					hash_port0 + port);
+ +		head = &hinfo->bhash[inet_bhashfn(net, port,
+ +						  hinfo->bhash_size)];
+ +		tb = inet_csk(sk)->icsk_bind_hash;
+ +		spin_lock_bh(&head->lock);
+ +		if (sk_head(&tb->owners) == sk && !sk->sk_bind_node.next) {
+ +			inet_ehash_nolisten(sk, NULL, NULL);
+ +			spin_unlock_bh(&head->lock);
+ +			return 0;
+ +		}
+ +		spin_unlock(&head->lock);
+ +		/* No definite answer... Walk to established hash table */
+ +		ret = check_established(death_row, sk, port, NULL);
+  		local_bh_enable();
+  		return ret;
+  	}
+diff --git a/include/net/inet_connection_sock.h b/include/net/inet_connection_sock.h
+index 028e481d4ae9..c68703e25014 100644
+--- a/include/net/inet_connection_sock.h
++++ b/include/net/inet_connection_sock.h
+@@ -92,6 +92,7 @@ struct inet_connection_sock {
+ 	u32			  icsk_rto_max;
+ 	__u32                     icsk_delack_max;
+ 	__u32			  icsk_pmtu_cookie;
++	unsigned char		  unhashed_state;
+ 	const struct tcp_congestion_ops *icsk_ca_ops;
+ 	const struct inet_connection_sock_af_ops *icsk_af_ops;
+ 	const struct tcp_ulp_ops  *icsk_ulp_ops;
+* Unmerged path net/ipv4/inet_connection_sock.c
+* Unmerged path net/ipv4/inet_hashtables.c
