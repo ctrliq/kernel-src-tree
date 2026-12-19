@@ -1,0 +1,178 @@
+pNFS: avoid repeatedly cancelling I/O for the same lseg
+
+jira KERNEL-2089
+cve CVE-2026-145913
+Rebuild_History Non-Buildable kernel-6.12.0-264.28.1.el10_3
+commit-author Tim Menninger <tmenninger@everpuredata.com>
+commit 9e28836b480c66cca4c3d391177f5b3a50927f7d
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.28.1.el10_3/9e28836b.failed
+
+Commit b739a5bd9d9f ("NFSv4/flexfiles: Cancel I/O if the layout is
+recalled or revoked") added I/O cancellation when a layout segment is
+invalidated while outstanding references remain.
+
+The invalid segment stays on the layout's segment list until those
+references drain. Subsequent scans can find it again and repeatedly
+invoke the layout driver's cancel_io() callback. For flexfiles, this
+cancels matching RPC tasks and disconnects data server RPC clients.
+During RPC/RDMA data server recovery, repeated cancellation can cause a
+reconnect loop that consumes essentially all client CPU and prevents
+forward progress.
+
+Record cancellation requests per mirror stripe in the flexfiles layout
+segment. Each stripe is cancelled at most once, regardless of how many
+times the invalid segment is encountered. A per-stripe bitmap rather
+than a single per-segment bit preserves the ability to cancel I/O to a
+different device after an earlier device-specific cancellation.
+
+Cancellation is best-effort. An RPC that has already passed the
+layout-validity check may not yet be visible to the cancellation
+scan. Such I/O retains its lseg reference and remains subject to
+the normal RPC completion and recovery paths. Suppress repeated
+cancellation and disconnect requests without changing the existing
+lseg lifetime and deferred layout-return accounting.
+
+This reproduced on 6.8.0, 7.0.0, and 7.4.0-rc1. It was tested on
+7.4.0-rc1 with sustained pNFS/flexfiles I/O over RPC/RDMA while
+restarting the NFS service on a data server. Without it, repeated
+cancellation led to a reconnect loop and no workload recovery. With it,
+the client recovered after the data server returned.
+
+Fixes: b739a5bd9d9f ("NFSv4/flexfiles: Cancel I/O if the layout is recalled or revoked")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Tim Menninger <tmenninger@everpuredata.com>
+	Signed-off-by: Anna Schumaker <anna.schumaker@hammerspace.com>
+(cherry picked from commit 9e28836b480c66cca4c3d391177f5b3a50927f7d)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/nfs/flexfilelayout/flexfilelayout.c
+diff --cc fs/nfs/flexfilelayout/flexfilelayout.c
+index bb3f6c18630c,4419ded8fe58..000000000000
+--- a/fs/nfs/flexfilelayout/flexfilelayout.c
++++ b/fs/nfs/flexfilelayout/flexfilelayout.c
+@@@ -2423,22 -2587,98 +2431,38 @@@ static void ff_layout_cancel_io(struct 
+  	for (idx = 0; idx < flseg->mirror_array_cnt; idx++) {
+  		mirror = flseg->mirror_array[idx];
+  		for (dss_id = 0; dss_id < mirror->dss_count; dss_id++) {
+ -			if (devid && memcmp(&mirror->dss[dss_id].devid, devid,
+ -					    sizeof(*devid)) != 0)
+ +			mirror_ds = mirror->dss[dss_id].mirror_ds;
+ +			if (IS_ERR_OR_NULL(mirror_ds))
+  				continue;
+++<<<<<<< HEAD
+ +			ds = mirror->dss[dss_id].mirror_ds->ds;
+++=======
++ 			/* Do not cancel a stripe again while this lseg drains. */
++ 			if (test_and_set_bit(idx * mirror->dss_count + dss_id,
++ 					     flseg->cancelled_stripes))
++ 				continue;
++ 			rcu_read_lock();
++ 			mirror_ds = rcu_dereference(mirror->dss[dss_id].mirror_ds);
++ 			if (IS_ERR_OR_NULL(mirror_ds) ||
++ 			    !atomic_inc_not_zero(&mirror_ds->id_node.ref)) {
++ 				rcu_read_unlock();
++ 				continue;
++ 			}
++ 			rcu_read_unlock();
++ 			ds = mirror_ds->ds;
+++>>>>>>> 9e28836b480c (pNFS: avoid repeatedly cancelling I/O for the same lseg)
+  			if (!ds)
+ -				goto next;
+ +				continue;
+  			ds_clp = ds->ds_clp;
+  			if (!ds_clp)
+ -				goto next;
+ +				continue;
+  			clnt = ds_clp->cl_rpcclient;
+  			if (!clnt)
+ -				goto next;
+ -			if (!rpc_cancel_tasks(clnt, -ECANCELED,
+ -					      ff_layout_match_io, lseg))
+ -				goto next;
+ -			rpc_clnt_disconnect(clnt);
+ -next:
+ -			nfs4_ff_layout_put_deviceid(mirror_ds);
+ -		}
+ -	}
+ -}
+ -
+ -/* Called under @lo's inode i_lock. */
+ -static bool ff_layout_references_deviceid(struct pnfs_layout_hdr *lo,
+ -					  const struct nfs4_deviceid *id)
+ -{
+ -	struct nfs4_flexfile_layout *flo = FF_LAYOUT_FROM_HDR(lo);
+ -	struct nfs4_ff_layout_mirror *mirror;
+ -	u32 dss_id;
+ -
+ -	list_for_each_entry(mirror, &flo->mirrors, mirrors)
+ -		for (dss_id = 0; dss_id < mirror->dss_count; dss_id++)
+ -			if (memcmp(&mirror->dss[dss_id].devid, id,
+ -				   sizeof(*id)) == 0)
+ -				return true;
+ -	return false;
+ -}
+ -
+ -/*
+ - * Un-pin every stripe node resolved from @id: in-flight I/O drains on the
+ - * old node through its own reference, the next I/O re-resolves.
+ - */
+ -static void ff_layout_reresolve_deviceid(struct pnfs_layout_hdr *lo,
+ -					 const struct nfs4_deviceid *id,
+ -					 bool immediate,
+ -					 struct list_head *head)
+ -{
+ -	struct nfs4_flexfile_layout *flo = FF_LAYOUT_FROM_HDR(lo);
+ -	struct nfs4_ff_layout_mirror *mirror;
+ -	struct nfs4_ff_layout_ds *old;
+ -	struct nfs4_deviceid_put *put;
+ -	u32 dss_id;
+ -
+ -	list_for_each_entry(mirror, &flo->mirrors, mirrors) {
+ -		for (dss_id = 0; dss_id < mirror->dss_count; dss_id++) {
+ -			if (memcmp(&mirror->dss[dss_id].devid, id,
+ -				   sizeof(*id)) != 0)
+  				continue;
+ -			/* Allocate before un-pinning: on failure the reference
+ -			 * stays put rather than being dropped here, where the
+ -			 * final put may not sleep.
+ -			 */
+ -			put = kzalloc_obj(*put, GFP_ATOMIC);
+ -			if (!put)
+ -				continue;
+ -			old = unrcu_pointer(
+ -				xchg(&mirror->dss[dss_id].mirror_ds, NULL));
+ -			if (IS_ERR_OR_NULL(old)) {
+ -				kfree(put);
+ +			if (!rpc_cancel_tasks(clnt, -EAGAIN,
+ +					      ff_layout_match_io, lseg))
+  				continue;
+ -			}
+ -			/* A node still hashed was fetched after the unhash
+ -			 * and carries the new mapping; mark only the
+ -			 * superseded ones.
+ -			 */
+ -			if (immediate &&
+ -			    hlist_unhashed_lockless(&old->id_node.node))
+ -				nfs4_mark_deviceid_unavailable(&old->id_node);
+ -			put->dev = &old->id_node;
+ -			list_add(&put->node, head);
+ +			rpc_clnt_disconnect(clnt);
+  		}
+  	}
+  }
+* Unmerged path fs/nfs/flexfilelayout/flexfilelayout.c
+diff --git a/fs/nfs/flexfilelayout/flexfilelayout.h b/fs/nfs/flexfilelayout/flexfilelayout.h
+index 17a008c8e97c..dcd725a8c063 100644
+--- a/fs/nfs/flexfilelayout/flexfilelayout.h
++++ b/fs/nfs/flexfilelayout/flexfilelayout.h
+@@ -109,6 +109,7 @@ struct nfs4_ff_layout_segment {
+ 	u64				stripe_unit;
+ 	u32				flags;
+ 	u32				mirror_array_cnt;
++	unsigned long			*cancelled_stripes;
+ 	struct nfs4_ff_layout_mirror	*mirror_array[] __counted_by(mirror_array_cnt);
+ };
+ 

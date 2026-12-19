@@ -1,0 +1,166 @@
+nfsd: convert global state_lock to per-net deleg_lock
+
+jira KERNEL-2089
+Rebuild_History Non-Buildable kernel-6.12.0-264.28.1.el10_3
+commit-author Jeff Layton <jlayton@kernel.org>
+commit 8be12e0cf21110f1e0b7fd21711ff13fb75bee72
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.28.1.el10_3/8be12e0c.failed
+
+Replace the global state_lock spinlock with a per-nfsd_net deleg_lock.
+The state_lock was only used to protect delegation lifecycle operations
+(the del_recall_lru list and delegation hash/unhash), all of which are
+scoped to a single network namespace. Making the lock per-net removes
+a source of unnecessary contention between containers.
+
+	Signed-off-by: Jeff Layton <jlayton@kernel.org>
+	Signed-off-by: Chuck Lever <chuck.lever@oracle.com>
+(cherry picked from commit 8be12e0cf21110f1e0b7fd21711ff13fb75bee72)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/nfsd/nfs4state.c
+diff --cc fs/nfsd/nfs4state.c
+index 19c83d3eb63b,ba49f49bb93b..000000000000
+--- a/fs/nfsd/nfs4state.c
++++ b/fs/nfsd/nfs4state.c
+@@@ -9664,3 -9440,107 +9665,110 @@@ out_status
+  	nfs4_put_stid(&dp->dl_stid);
+  	return status;
+  }
+++<<<<<<< HEAD
+++=======
++ 
++ /**
++  * nfsd_get_dir_deleg - attempt to get a directory delegation
++  * @cstate: compound state
++  * @gdd: GET_DIR_DELEGATION arg/resp structure
++  * @nf: nfsd_file opened on the directory
++  *
++  * Given a GET_DIR_DELEGATION request @gdd, attempt to acquire a delegation
++  * on the directory to which @nf refers. Note that this does not set up any
++  * sort of async notifications for the delegation.
++  */
++ struct nfs4_delegation *
++ nfsd_get_dir_deleg(struct nfsd4_compound_state *cstate,
++ 		   struct nfsd4_get_dir_delegation *gdd,
++ 		   struct nfsd_file *nf)
++ {
++ 	struct nfs4_client *clp = cstate->clp;
++ 	struct nfsd_net *nn = net_generic(clp->net, nfsd_net_id);
++ 	struct nfs4_delegation *dp;
++ 	struct file_lease *fl;
++ 	struct nfs4_file *fp, *rfp;
++ 	int status = 0;
++ 
++ 	fp = nfsd4_alloc_file();
++ 	if (!fp)
++ 		return ERR_PTR(-ENOMEM);
++ 
++ 	nfsd4_file_init(&cstate->current_fh, fp);
++ 
++ 	rfp = nfsd4_file_hash_insert(fp, &cstate->current_fh);
++ 	if (unlikely(!rfp)) {
++ 		put_nfs4_file(fp);
++ 		return ERR_PTR(-ENOMEM);
++ 	}
++ 
++ 	if (rfp != fp) {
++ 		put_nfs4_file(fp);
++ 		fp = rfp;
++ 	}
++ 
++ 	/* if this client already has one, return that it's unavailable */
++ 	spin_lock(&nn->deleg_lock);
++ 	spin_lock(&fp->fi_lock);
++ 	/* existing delegation? */
++ 	if (nfs4_delegation_exists(clp, fp)) {
++ 		status = -EAGAIN;
++ 	} else if (!fp->fi_deleg_file) {
++ 		fp->fi_deleg_file = nfsd_file_get(nf);
++ 		fp->fi_delegees = 1;
++ 	} else {
++ 		++fp->fi_delegees;
++ 	}
++ 	spin_unlock(&fp->fi_lock);
++ 	spin_unlock(&nn->deleg_lock);
++ 
++ 	if (status) {
++ 		put_nfs4_file(fp);
++ 		return ERR_PTR(status);
++ 	}
++ 
++ 	/* Try to set up the lease */
++ 	status = -ENOMEM;
++ 	dp = alloc_init_deleg(clp, fp, NULL, NFS4_OPEN_DELEGATE_READ);
++ 	if (!dp)
++ 		goto out_delegees;
++ 
++ 	fl = nfs4_alloc_init_lease(dp);
++ 	if (!fl)
++ 		goto out_put_stid;
++ 
++ 	status = kernel_setlease(nf->nf_file,
++ 				 fl->c.flc_type, &fl, NULL);
++ 	if (fl)
++ 		locks_free_lease(fl);
++ 	if (status)
++ 		goto out_put_stid;
++ 
++ 	/*
++ 	 * Now, try to hash it. This can fail if we race another nfsd task
++ 	 * trying to set a delegation on the same file. If that happens,
++ 	 * then just say UNAVAIL.
++ 	 */
++ 	spin_lock(&nn->deleg_lock);
++ 	spin_lock(&clp->cl_lock);
++ 	spin_lock(&fp->fi_lock);
++ 	status = hash_delegation_locked(dp, fp);
++ 	spin_unlock(&fp->fi_lock);
++ 	spin_unlock(&clp->cl_lock);
++ 	spin_unlock(&nn->deleg_lock);
++ 
++ 	if (!status) {
++ 		put_nfs4_file(fp);
++ 		return dp;
++ 	}
++ 
++ 	/* Something failed. Drop the lease and clean up the stid */
++ 	kernel_setlease(fp->fi_deleg_file->nf_file, F_UNLCK, NULL, (void **)&dp);
++ out_put_stid:
++ 	nfs4_put_stid(&dp->dl_stid);
++ out_delegees:
++ 	put_deleg_file(fp);
++ 	put_nfs4_file(fp);
++ 	return ERR_PTR(status);
++ }
+++>>>>>>> 8be12e0cf211 (nfsd: convert global state_lock to per-net deleg_lock)
+diff --git a/fs/nfsd/netns.h b/fs/nfsd/netns.h
+index 8dae615d701c..ee3f5a83cc52 100644
+--- a/fs/nfsd/netns.h
++++ b/fs/nfsd/netns.h
+@@ -109,6 +109,9 @@ struct nfsd_net {
+ 	 */
+ 	struct list_head client_lru;
+ 	struct list_head close_lru;
++
++	/* protects del_recall_lru and delegation hash/unhash */
++	spinlock_t deleg_lock ____cacheline_aligned;
+ 	struct list_head del_recall_lru;
+ 
+ 	/* protected by blocked_locks_lock */
+* Unmerged path fs/nfsd/nfs4state.c
+diff --git a/fs/nfsd/state.h b/fs/nfsd/state.h
+index f01f8f3ae99d..a5b286521144 100644
+--- a/fs/nfsd/state.h
++++ b/fs/nfsd/state.h
+@@ -123,7 +123,7 @@ struct nfs4_stid {
+ #define SC_TYPE_LAYOUT		BIT(3)
+ 	unsigned short		sc_type;
+ 
+-/* state_lock protects sc_status for delegation stateids.
++/* nn->deleg_lock protects sc_status for delegation stateids.
+  * ->cl_lock protects sc_status for open and lock stateids.
+  * ->st_mutex also protect sc_status for open stateids.
+  * ->ls_lock protects sc_status for layout stateids.

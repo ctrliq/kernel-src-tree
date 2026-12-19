@@ -1,0 +1,149 @@
+NFSD: Prevent client use-after-free during admin state revocation
+
+jira KERNEL-2089
+cve CVE-2026-89660
+Rebuild_History Non-Buildable kernel-6.12.0-264.28.1.el10_3
+commit-author Chuck Lever <chuck.lever@oracle.com>
+commit e270e5a0778e5bff852c8862ce9576ce70359393
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.28.1.el10_3/e270e5a0.failed
+
+A stateid holds only a bare pointer to its nfs4_client; a stateid
+reference does not pin it.  The client survives only because
+__destroy_client() drains its stateids before free_client() runs.
+
+nfsd4_revoke_states() drops nn->client_lock across revoke_one_stid(),
+which dereferences the client to revoke a stateid and read
+clp->cl_minorversion.  A teardown racing the dropped lock can free
+the client first.
+
+Pinning cl_rpc_users under client_lock blocks the DESTROY_CLIENTID and
+EXCHANGE_ID teardown, which refuses while cl_rpc_users is non-zero.
+force_expire_client() ignores it: once its wait for cl_rpc_users to
+reach zero has passed, a later pin goes unnoticed.
+
+Under client_lock, skip a client whose cl_time is already zero --
+force_expire_client() clears it there before waiting -- otherwise pin
+cl_rpc_users before dropping the lock.  The walk then either sees the
+expiry and skips, or pins in time for that wait to cover the revoke.
+
+Fixes: 1c13bf9f2e3c ("nfsd: allow lock state ids to be revoked and then freed")
+	Cc: stable@vger.kernel.org
+	Reviewed-by: NeilBrown <neil@brown.name>
+	Reviewed-by: Jeff Layton <jlayton@kernel.org>
+Link: https://patch.msgid.link/20260709-cel-v4-3-1d519d9be0cb@kernel.org
+	Signed-off-by: Chuck Lever <cel@kernel.org>
+(cherry picked from commit e270e5a0778e5bff852c8862ce9576ce70359393)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/nfsd/nfs4state.c
+diff --cc fs/nfsd/nfs4state.c
+index a0d8ab8aae65,565fa2ff5ba5..000000000000
+--- a/fs/nfsd/nfs4state.c
++++ b/fs/nfsd/nfs4state.c
+@@@ -1881,86 -1965,21 +1881,99 @@@ void nfsd4_revoke_states(struct nfsd_ne
+  		struct nfs4_client *clp;
+  	retry:
+  		list_for_each_entry(clp, head, cl_idhash) {
+- 			struct nfs4_stid *stid = find_one_sb_stid(clp, sb,
+- 								  sc_types);
++ 			struct nfs4_stid *stid;
++ 
++ 			/*
++ 			 * force_expire_client() ignores cl_rpc_users once
++ 			 * its wait_event() has passed, so pinning cannot
++ 			 * keep an already-expiring client alive; the
++ 			 * expiry path revokes its states instead.
++ 			 */
++ 			if (is_client_expired(clp))
++ 				continue;
++ 			stid = find_one_sb_stid(clp, sb, sc_types);
+  			if (stid) {
+++<<<<<<< HEAD
+ +				struct nfs4_ol_stateid *stp;
+ +				struct nfs4_delegation *dp;
+ +				struct nfs4_layout_stateid *ls;
+ +
+++=======
++ 				atomic_inc(&clp->cl_rpc_users);
+++>>>>>>> e270e5a0778e (NFSD: Prevent client use-after-free during admin state revocation)
+  				spin_unlock(&nn->client_lock);
+ -				revoke_one_stid(nn, clp, stid);
+ +				switch (stid->sc_type) {
+ +				case SC_TYPE_OPEN:
+ +					stp = openlockstateid(stid);
+ +					mutex_lock_nested(&stp->st_mutex,
+ +							  OPEN_STATEID_MUTEX);
+ +
+ +					spin_lock(&clp->cl_lock);
+ +					if (stid->sc_status == 0) {
+ +						stid->sc_status |=
+ +							SC_STATUS_ADMIN_REVOKED;
+ +						atomic_inc(&clp->cl_admin_revoked);
+ +						spin_unlock(&clp->cl_lock);
+ +						release_all_access(stp);
+ +					} else
+ +						spin_unlock(&clp->cl_lock);
+ +					mutex_unlock(&stp->st_mutex);
+ +					break;
+ +				case SC_TYPE_LOCK:
+ +					stp = openlockstateid(stid);
+ +					mutex_lock_nested(&stp->st_mutex,
+ +							  LOCK_STATEID_MUTEX);
+ +					spin_lock(&clp->cl_lock);
+ +					if (stid->sc_status == 0) {
+ +						struct nfs4_lockowner *lo =
+ +							lockowner(stp->st_stateowner);
+ +						struct nfsd_file *nf;
+ +
+ +						stid->sc_status |=
+ +							SC_STATUS_ADMIN_REVOKED;
+ +						atomic_inc(&clp->cl_admin_revoked);
+ +						spin_unlock(&clp->cl_lock);
+ +						nf = find_any_file(stp->st_stid.sc_file);
+ +						if (nf) {
+ +							get_file(nf->nf_file);
+ +							filp_close(nf->nf_file,
+ +								   (fl_owner_t)lo);
+ +							nfsd_file_put(nf);
+ +						}
+ +						release_all_access(stp);
+ +					} else
+ +						spin_unlock(&clp->cl_lock);
+ +					mutex_unlock(&stp->st_mutex);
+ +					break;
+ +				case SC_TYPE_DELEG:
+ +					/* Extra reference guards against concurrent
+ +					 * FREE_STATEID; revoke_delegation() consumes
+ +					 * it, otherwise release it directly.
+ +					 */
+ +					refcount_inc(&stid->sc_count);
+ +					dp = delegstateid(stid);
+ +					spin_lock(&state_lock);
+ +					if (!unhash_delegation_locked(
+ +						    dp, SC_STATUS_ADMIN_REVOKED))
+ +						dp = NULL;
+ +					spin_unlock(&state_lock);
+ +					if (dp)
+ +						revoke_delegation(dp);
+ +					else
+ +						nfs4_put_stid(stid);
+ +					break;
+ +				case SC_TYPE_LAYOUT:
+ +					ls = layoutstateid(stid);
+ +					spin_lock(&clp->cl_lock);
+ +					if (stid->sc_status == 0) {
+ +						stid->sc_status |=
+ +							SC_STATUS_ADMIN_REVOKED;
+ +						atomic_inc(&clp->cl_admin_revoked);
+ +					}
+ +					spin_unlock(&clp->cl_lock);
+ +					nfsd4_close_layout(ls);
+ +					break;
+ +				}
+  				nfs4_put_stid(stid);
+  				spin_lock(&nn->client_lock);
+  				if (clp->cl_minorversion == 0)
+* Unmerged path fs/nfsd/nfs4state.c
