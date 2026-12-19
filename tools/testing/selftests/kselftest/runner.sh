@@ -149,6 +149,12 @@ run_one()
 			tap_prefix >&4) 3>&1) |
 			(read xs; exit $xs)) 4>>"$logfile"
 		rc=$?
+		# A test that timed out may have been killed in the middle of
+		# printing a line. Terminate it, so that what is printed next
+		# doesn't end up on that line.
+		if [ "$rc" -eq "$timeout_rc" ]; then
+			echo "#" >> "$logfile"
+		fi
 		if [ -n "$per_test_timing" ]; then
 			elapsed=$(($(uptime_cs) - start))
 			printf '# time: %d.%02ds\n' \
@@ -160,7 +166,6 @@ run_one()
 		"$skip_rc")
 			echo "ok $test_num $TEST_HDR_MSG # SKIP";;
 		"$timeout_rc")
-			echo "#"
 			echo "not ok $test_num $TEST_HDR_MSG # TIMEOUT $kselftest_timeout seconds";;
 		*)
 			echo "not ok $test_num $TEST_HDR_MSG # exit=$rc";;
