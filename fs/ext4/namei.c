@@ -3908,6 +3908,131 @@ release_bh:
 	return retval;
 }
 
+/*
+ * RENAME_TMPFILE: give an O_TMPFILE inode that was never linked its first
+ * name.  For the inode this is what ext4_link() does: it gets a link and
+ * leaves the orphan list.  The new directory entry and the inode that it
+ * may replace are handled as in ext4_rename().  There is no old directory
+ * entry.
+ */
+static int ext4_rename_tmpfile(struct dentry *old_dentry,
+			       struct inode *new_dir, struct dentry *new_dentry)
+{
+	handle_t *handle;
+	struct inode *inode = d_inode(old_dentry);
+	struct super_block *sb = inode->i_sb;
+	struct ext4_renament new = {
+		.dir = new_dir,
+		.dentry = new_dentry,
+		.inode = d_inode(new_dentry),
+	};
+	int retval, retries = 0;
+
+	if (new.inode && new.inode->i_nlink == 0) {
+		EXT4_ERROR_INODE(new.inode,
+				 "target of rename is already freed");
+		return -EFSCORRUPTED;
+	}
+
+	retval = fscrypt_prepare_link(old_dentry, new_dir, new_dentry);
+	if (retval)
+		return retval;
+
+	if ((ext4_test_inode_flag(new_dir, EXT4_INODE_PROJINHERIT)) &&
+	    (!projid_eq(EXT4_I(new_dir)->i_projid, EXT4_I(inode)->i_projid)))
+		return -EXDEV;
+
+	retval = dquot_initialize(new.dir);
+	if (retval)
+		return retval;
+
+	/*
+	 * Initialize quotas before so that eventual writes go
+	 * in separate transaction
+	 */
+	if (new.inode) {
+		retval = dquot_initialize(new.inode);
+		if (retval)
+			return retval;
+	}
+
+	new.bh = ext4_find_entry(new.dir, &new.dentry->d_name,
+				 &new.de, &new.inlined);
+	if (IS_ERR(new.bh))
+		return PTR_ERR(new.bh);
+	if (new.bh && !new.inode) {
+		brelse(new.bh);
+		new.bh = NULL;
+	}
+	if (new.inode && !test_opt(sb, NO_AUTO_DA_ALLOC))
+		ext4_alloc_da_blocks(inode);
+
+retry:
+	handle = ext4_journal_start(new.dir, EXT4_HT_DIR,
+				    (2 * EXT4_DATA_TRANS_BLOCKS(sb) +
+				     EXT4_INDEX_EXTRA_TRANS_BLOCKS + 2));
+	if (IS_ERR(handle)) {
+		retval = PTR_ERR(handle);
+		goto release_bh;
+	}
+
+	if (IS_DIRSYNC(new.dir))
+		ext4_handle_sync(handle);
+
+	inode_set_ctime_current(inode);
+	ext4_inc_count(inode);
+
+	if (!new.bh)
+		retval = ext4_add_entry(handle, new.dentry, inode);
+	else
+		retval = ext4_setent(handle, &new, inode->i_ino,
+				     ext4_type_by_mode[(inode->i_mode & S_IFMT) >>
+						       S_SHIFT]);
+	if (retval) {
+		drop_nlink(inode);
+		ext4_journal_stop(handle);
+		if (retval == -ENOSPC && ext4_should_retry_alloc(sb, &retries))
+			goto retry;
+		goto release_bh;
+	}
+
+	retval = ext4_mark_inode_dirty(handle, inode);
+	/* The inode has its first link, so it is no orphan anymore. */
+	ext4_orphan_del(handle, inode);
+	if (unlikely(retval))
+		goto end_rename;
+
+	if (new.inode) {
+		ext4_dec_count(new.inode);
+		inode_set_ctime_current(new.inode);
+		ext4_fc_track_unlink(handle, new.dentry);
+	}
+	/*
+	 * Fast commit replay may never have seen this inode, in which case
+	 * it could not link it.  Track this as the creation of the inode,
+	 * which makes replay write the inode before it adds the name.
+	 */
+	if (test_opt2(sb, JOURNAL_FAST_COMMIT) &&
+	    !(EXT4_SB(sb)->s_mount_state & EXT4_FC_REPLAY) &&
+	    !(ext4_test_mount_flag(sb, EXT4_MF_FC_INELIGIBLE)))
+		__ext4_fc_track_create(handle, inode, new.dentry);
+
+	if (new.inode) {
+		retval = ext4_mark_inode_dirty(handle, new.inode);
+		if (unlikely(retval))
+			goto end_rename;
+		if (!new.inode->i_nlink)
+			ext4_orphan_add(handle, new.inode);
+	}
+	retval = 0;
+
+end_rename:
+	ext4_journal_stop(handle);
+release_bh:
+	brelse(new.bh);
+	return retval;
+}
+
 static int ext4_cross_rename(struct inode *old_dir, struct dentry *old_dentry,
 			     struct inode *new_dir, struct dentry *new_dentry)
 {
@@ -4060,8 +4185,12 @@ static int ext4_rename2(const struct mnt_idmap *idmap,
 	if (unlikely(err))
 		return err;
 
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT |
+		      RENAME_TMPFILE))
 		return -EINVAL;
+
+	if (flags & RENAME_TMPFILE)
+		return ext4_rename_tmpfile(old_dentry, new_dir, new_dentry);
 
 	err = fscrypt_prepare_rename(old_dir, old_dentry, new_dir, new_dentry,
 				     flags);
