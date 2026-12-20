@@ -64,7 +64,7 @@ int io_renameat_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 	ren->new_dfd = READ_ONCE(sqe->len);
 	ren->flags = READ_ONCE(sqe->rename_flags);
 
-	err = delayed_getname(&ren->oldpath, oldf);
+	err = delayed_getname_uflags(&ren->oldpath, oldf, ren->flags);
 	if (unlikely(err))
 		return err;
 
