@@ -8822,16 +8822,184 @@ out_fscrypt_names:
 	return ret;
 }
 
+/*
+ * RENAME_TMPFILE: give an O_TMPFILE inode that was never linked its first name.
+ * For the inode this is what btrfs_link() does: it gets its first link and its
+ * orphan item is deleted.  An inode that already has the name is unlinked first,
+ * as in btrfs_rename().  There is no old directory entry.
+ */
+static int btrfs_rename_tmpfile(struct dentry *old_dentry, struct inode *new_dir,
+				struct dentry *new_dentry)
+{
+	struct btrfs_trans_handle *trans;
+	struct btrfs_root *root = BTRFS_I(new_dir)->root;
+	struct inode *new_inode = d_inode(new_dentry);
+	struct inode *inode = d_inode(old_dentry);
+	struct btrfs_dir_index_prealloc *prealloc = NULL;
+	struct fscrypt_name fname;
+	unsigned int trans_num_items;
+	u64 index = 0;
+	int ret;
+	int ret2;
+
+	if (btrfs_ino(BTRFS_I(new_dir)) == BTRFS_EMPTY_SUBVOL_DIR_OBJECTID)
+		return -EPERM;
+
+	/* The inode can only get a name in the subvolume it was created in. */
+	if (btrfs_root_id(root) != btrfs_root_id(BTRFS_I(inode)->root))
+		return -EXDEV;
+
+	ret = fscrypt_setup_filename(new_dir, &new_dentry->d_name, 0, &fname);
+	if (ret)
+		return ret;
+
+	/* Check for collisions, even if the name isn't there. */
+	ret = btrfs_check_dir_item_collision(root, new_dir->i_ino, &fname.disk_name);
+	if (ret) {
+		/* We shouldn't get -EEXIST without a new_inode. */
+		if (ret != -EEXIST || WARN_ON(!new_inode))
+			goto out_fscrypt_name;
+	}
+	ret = 0;
+
+	/*
+	 * We're replacing one file with another.  Start IO on it now so we
+	 * don't add too much work to the end of the transaction.
+	 */
+	if (new_inode && new_inode->i_size)
+		filemap_flush(inode->i_mapping);
+
+	/*
+	 * 1 to update inode
+	 * 1 to add inode ref
+	 * 1 to add dir item
+	 * 1 to add dir index
+	 * 1 to update parent inode
+	 * 1 to remove orphan item
+	 */
+	trans_num_items = 6;
+	if (new_inode) {
+		/*
+		 * 1 to update inode
+		 * 1 to remove inode ref
+		 * 1 to remove dir item
+		 * 1 to remove dir index
+		 * 1 to possibly add orphan item
+		 */
+		trans_num_items += 5;
+	}
+	trans = btrfs_start_transaction(root, trans_num_items);
+	if (IS_ERR(trans)) {
+		ret = PTR_ERR(trans);
+		goto out_fscrypt_name;
+	}
+
+	ret = btrfs_set_inode_index(BTRFS_I(new_dir), &index);
+	if (ret)
+		goto out_trans;
+
+	/*
+	 * When not overwriting an existing entry, pre-allocate the delayed dir
+	 * index now so that ENOMEM is returned before any btree modifications.
+	 */
+	if (!new_inode) {
+		prealloc = btrfs_prealloc_delayed_dir_index(BTRFS_I(new_dir),
+							    fname.disk_name.name,
+							    fname.disk_name.len);
+		if (IS_ERR(prealloc)) {
+			ret = PTR_ERR(prealloc);
+			prealloc = NULL;
+			goto out_trans;
+		}
+	}
+
+	ret = btrfs_insert_inode_ref(trans, root, &fname.disk_name,
+				     btrfs_ino(BTRFS_I(inode)),
+				     btrfs_ino(BTRFS_I(new_dir)), index);
+	if (ret)
+		goto out_trans;
+
+	inode_inc_iversion(inode);
+	inode_set_ctime_current(inode);
+
+	/*
+	 * Pin the log to prevent any concurrent task from syncing a log in
+	 * which the directory was logged after we removed the entry of the
+	 * inode that is replaced and before we add the new entry.  Replaying
+	 * such a log after a power failure would leave us with neither the old
+	 * nor the new file.  btrfs_log_new_name() logs the new name before we
+	 * unpin the log if the directory was logged.
+	 */
+	btrfs_pin_log_trans(root);
+
+	if (new_inode) {
+		inode_inc_iversion(new_inode);
+		ret = btrfs_unlink_inode(trans, BTRFS_I(new_dir),
+					 BTRFS_I(new_inode), &fname.disk_name);
+		if (unlikely(ret)) {
+			btrfs_abort_transaction(trans, ret);
+			goto out_log_trans;
+		}
+		if (new_inode->i_nlink == 0) {
+			ret = btrfs_orphan_add(trans, BTRFS_I(new_inode));
+			if (unlikely(ret)) {
+				btrfs_abort_transaction(trans, ret);
+				goto out_log_trans;
+			}
+		}
+	}
+
+	ret = btrfs_add_link(trans, BTRFS_I(new_dir), BTRFS_I(inode),
+			     &fname.disk_name, false, index, prealloc);
+	prealloc = NULL;
+	if (unlikely(ret)) {
+		btrfs_abort_transaction(trans, ret);
+		goto out_log_trans;
+	}
+
+	/* Link added, now we update the inode item with the new link count. */
+	inc_nlink(inode);
+	ret = btrfs_update_inode(trans, BTRFS_I(inode));
+	if (unlikely(ret)) {
+		btrfs_abort_transaction(trans, ret);
+		goto out_log_trans;
+	}
+
+	/* The inode has its first link, so it is not an orphan anymore. */
+	ret = btrfs_orphan_del(trans, BTRFS_I(inode));
+	if (unlikely(ret)) {
+		btrfs_abort_transaction(trans, ret);
+		goto out_log_trans;
+	}
+
+	BTRFS_I(inode)->dir_index = index;
+	btrfs_log_new_name(trans, old_dentry, BTRFS_I(new_dir), 0,
+			   new_dentry->d_parent);
+
+out_log_trans:
+	btrfs_end_log_trans(root);
+out_trans:
+	btrfs_free_delayed_dir_index_prealloc(trans, prealloc);
+	ret2 = btrfs_end_transaction(trans);
+	ret = ret ? ret : ret2;
+out_fscrypt_name:
+	fscrypt_free_filename(&fname);
+	return ret;
+}
+
 static int btrfs_rename2(const struct mnt_idmap *idmap, struct inode *old_dir,
 			 struct dentry *old_dentry, struct inode *new_dir,
 			 struct dentry *new_dentry, unsigned int flags)
 {
 	int ret;
 
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT |
+		      RENAME_TMPFILE))
 		return -EINVAL;
 
-	if (flags & RENAME_EXCHANGE)
+	if (flags & RENAME_TMPFILE)
+		ret = btrfs_rename_tmpfile(old_dentry, new_dir, new_dentry);
+	else if (flags & RENAME_EXCHANGE)
 		ret = btrfs_rename_exchange(old_dir, old_dentry, new_dir,
 					    new_dentry);
 	else

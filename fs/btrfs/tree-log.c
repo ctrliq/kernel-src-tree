@@ -8057,7 +8057,9 @@ void btrfs_record_new_subvolume(const struct btrfs_trans_handle *trans,
  *                      of a rename. For a link operation, it must be NULL.
  * @old_dir_index:      The index number associated with the old name, meaningful
  *                      only for rename operations (when @old_dir is not NULL).
- *                      Ignored for link operations.
+ *                      Ignored for link operations. Zero if a rename gives a
+ *                      tmpfile its first name, in which case there is no old
+ *                      name and @old_dir is the new parent directory.
  * @parent:             The dentry associated with the directory under which the
  *                      new name is located.
  *
@@ -8125,8 +8127,10 @@ void btrfs_log_new_name(struct btrfs_trans_handle *trans,
 	 * dir entry deleted. This is needed because we will also log the new
 	 * name of the renamed inode, so we need to make sure that after log
 	 * replay we don't end up with both the new and old dir entries existing.
+	 * A tmpfile that got its first name has no old dir entry.
 	 */
-	if (old_dir && old_dir->logged_trans == trans->transid) {
+	if (old_dir && old_dir_index &&
+	    old_dir->logged_trans == trans->transid) {
 		struct btrfs_root *log = old_dir->root->log_root;
 		struct btrfs_path *path;
 		struct fscrypt_name fname;
