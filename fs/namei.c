@@ -6399,6 +6399,122 @@ out:
 }
 EXPORT_SYMBOL(vfs_rename);
 
+/*
+ * renameat2() with AT_SOURCE_EMPTY_PATH and an empty source path: the source
+ * is the file that @olddfd refers to.  It must be an O_TMPFILE file that was
+ * never linked and it is given its first name, atomically replacing a file
+ * that already has that name.
+ */
+static int filename_rename_tmpfile(int olddfd, struct filename *from,
+				   int newdfd, struct filename *to,
+				   unsigned int flags)
+{
+	struct renamedata rd;
+	struct path old_path, new_path;
+	struct qstr new_last;
+	enum last_type new_type;
+	struct delegated_inode delegated_inode = { };
+	unsigned int lookup_flags = 0;
+	bool should_retry = false;
+	int error;
+
+	/* There is no old name to exchange or to put a whiteout at. */
+	if (flags & (RENAME_EXCHANGE | RENAME_WHITEOUT))
+		return -EINVAL;
+
+retry:
+	/*
+	 * A file descriptor is turned into a name here, so the same rules as
+	 * for linkat() with AT_EMPTY_PATH apply.
+	 */
+	error = filename_lookup(olddfd, from, lookup_flags | LOOKUP_LINKAT_EMPTY,
+				&old_path, NULL);
+	if (error)
+		return error;
+
+	error = filename_parentat(newdfd, to, lookup_flags, &new_path, &new_last,
+				  &new_type);
+	if (error)
+		goto exit1;
+
+	error = -EXDEV;
+	if (old_path.mnt != new_path.mnt)
+		goto exit2;
+
+	/*
+	 * Only regular files can be tmpfiles.  A root dentry has no parent
+	 * that could be locked to move it: it belongs to a pseudo filesystem
+	 * or it is a disconnected dentry that was obtained for a file handle.
+	 */
+	error = -EINVAL;
+	if (!d_is_reg(old_path.dentry) || IS_ROOT(old_path.dentry))
+		goto exit2;
+
+	error = -EBUSY;
+	if (flags & RENAME_NOREPLACE)
+		error = -EEXIST;
+	if (new_type != LAST_NORM)
+		goto exit2;
+
+	error = mnt_want_write(old_path.mnt);
+	if (error)
+		goto exit2;
+
+retry_deleg:
+	rd.mnt_idmap	   = mnt_idmap(old_path.mnt);
+	rd.old_parent	   = NULL;
+	rd.new_parent	   = new_path.dentry;
+	rd.delegated_inode = &delegated_inode;
+	rd.flags	   = (flags & RENAME_NOREPLACE) | RENAME_TMPFILE;
+
+	error = __start_renaming_dentry(&rd, lookup_flags, old_path.dentry,
+					&new_last);
+	if (error)
+		goto exit_lock_rename;
+
+	/* the source is not a directory, trailing slashes give -ENOTDIR */
+	error = -ENOTDIR;
+	if (new_last.name[new_last.len])
+		goto exit_unlock;
+
+	error = may_linkat(rd.mnt_idmap, &old_path);
+	if (unlikely(error))
+		goto exit_unlock;
+
+	/* The source gets a link and the target, if any, loses one. */
+	error = security_path_link(rd.old_dentry, &new_path, rd.new_dentry);
+	if (error)
+		goto exit_unlock;
+	if (d_is_positive(rd.new_dentry)) {
+		error = security_path_unlink(&new_path, rd.new_dentry);
+		if (error)
+			goto exit_unlock;
+	}
+
+	error = vfs_rename(&rd);
+exit_unlock:
+	end_renaming(&rd);
+exit_lock_rename:
+	if (is_delegated(&delegated_inode)) {
+		error = break_deleg_wait(&delegated_inode);
+		if (!error)
+			goto retry_deleg;
+	}
+	mnt_drop_write(old_path.mnt);
+exit2:
+	if (retry_estale(error, lookup_flags))
+		should_retry = true;
+	path_put(&new_path);
+exit1:
+	path_put(&old_path);
+	if (should_retry) {
+		should_retry = false;
+		lookup_flags |= LOOKUP_REVAL;
+		goto retry;
+	}
+	return error;
+}
+
 int filename_renameat2(int olddfd, struct filename *from,
 		       int newdfd, struct filename *to, unsigned int flags)
 {
@@ -6411,12 +6527,22 @@ int filename_renameat2(int olddfd, struct filename *from,
 	bool should_retry = false;
 	int error;
 
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT |
+		      AT_SOURCE_EMPTY_PATH))
 		return -EINVAL;
 
 	if ((flags & (RENAME_NOREPLACE | RENAME_WHITEOUT)) &&
 	    (flags & RENAME_EXCHANGE))
 		return -EINVAL;
+
+	if (flags & AT_SOURCE_EMPTY_PATH) {
+		/* An empty source path refers to olddfd itself. */
+		if (!IS_ERR(from) && !from->name[0])
+			return filename_rename_tmpfile(olddfd, from, newdfd, to,
+						       flags);
+		/* Otherwise the flag has no effect, as with AT_EMPTY_PATH. */
+		flags &= ~AT_SOURCE_EMPTY_PATH;
+	}
 
 retry:
 	error = filename_parentat(olddfd, from, lookup_flags, &old_path,
@@ -6505,7 +6631,7 @@ exit1:
 SYSCALL_DEFINE5(renameat2, int, olddfd, const char __user *, oldname,
 		int, newdfd, const char __user *, newname, unsigned int, flags)
 {
-	CLASS(filename, old)(oldname);
+	CLASS(filename_uflags, old)(oldname, flags);
 	CLASS(filename, new)(newname);
 	return filename_renameat2(olddfd, old, newdfd, new, flags);
 }

@@ -173,6 +173,11 @@ struct delegation {
 #define AT_RENAME_NOREPLACE	0x0001
 #define AT_RENAME_EXCHANGE	0x0002
 #define AT_RENAME_WHITEOUT	0x0004
+/*
+ * renameat2(2) takes two pathnames. This is AT_EMPTY_PATH for the first one:
+ * an empty source pathname operates on the source dirfd itself.
+ */
+#define AT_SOURCE_EMPTY_PATH	AT_EMPTY_PATH
 
 /* Flag for faccessat(2). */
 #define AT_EACCESS		0x200	/* Test access permitted for
