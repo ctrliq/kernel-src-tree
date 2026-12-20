@@ -3980,6 +3980,7 @@ __start_renaming_dentry(struct renamedata *rd, int lookup_flags,
 	struct dentry *trap;
 	struct dentry *d2;
 	int target_flags = LOOKUP_RENAME_TARGET | LOOKUP_CREATE;
+	bool tmpfile = rd->flags & RENAME_TMPFILE;
 	int err;
 
 	if (rd->flags & RENAME_EXCHANGE)
@@ -3991,9 +3992,13 @@ __start_renaming_dentry(struct renamedata *rd, int lookup_flags,
 	trap = lock_rename_child(old_dentry, rd->new_parent);
 	if (IS_ERR(trap))
 		return PTR_ERR(trap);
-	if (d_unhashed(old_dentry) ||
+	if (d_unhashed(old_dentry) != tmpfile ||
 	    (rd->old_parent && rd->old_parent != old_dentry->d_parent)) {
-		/* dentry was removed, or moved and explicit parent requested */
+		/*
+		 * dentry was removed, or moved and explicit parent requested.
+		 * The dentry of a tmpfile that was never linked is the other
+		 * way around: it only gets hashed once it was given a name.
+		 */
 		err = -EINVAL;
 		goto out_unlock;
 	}
@@ -4047,6 +4052,10 @@ out_unlock:
  * @rd.old_parent is confirmed to be the parent of @old_dentry.  If it
  * was originally %NULL, it is set.  In either case a reference is taken
  * so that end_renaming() can have a stable reference to unlock.
+ *
+ * If %RENAME_TMPFILE is set in @rd.flags, @old_dentry must be the dentry
+ * of a tmpfile that was never linked.  Its parent is locked as well, which
+ * vfs_rename() needs to move @old_dentry to its new name.
  *
  * References and the lock can be dropped with end_renaming()
  *
@@ -6055,6 +6064,116 @@ SYSCALL_DEFINE2(link, const char __user *, oldname, const char __user *, newname
 	return filename_linkat(AT_FDCWD, old, AT_FDCWD, new, 0);
 }
 
+/*
+ * Give a tmpfile that was never linked its first name, replacing the target
+ * if there is one.  There is no old directory entry to remove, so the checks
+ * on the source are those of vfs_link(), while the target and the dcache are
+ * handled as for any other rename.
+ */
+static int vfs_rename_tmpfile(struct renamedata *rd)
+{
+	struct inode *new_dir = d_inode(rd->new_parent);
+	struct dentry *old_dentry = rd->old_dentry;
+	struct dentry *new_dentry = rd->new_dentry;
+	struct delegated_inode *delegated_inode = rd->delegated_inode;
+	struct inode *source = old_dentry->d_inode;
+	struct inode *target = new_dentry->d_inode;
+	int error;
+
+	if (rd->flags & ~(RENAME_TMPFILE | RENAME_NOREPLACE))
+		return -EINVAL;
+	if (!source)
+		return -ENOENT;
+	if (!S_ISREG(source->i_mode))
+		return -EINVAL;
+
+	if (!target)
+		error = may_create_dentry(rd->mnt_idmap, new_dir, new_dentry);
+	else
+		error = may_delete_dentry(rd->mnt_idmap, new_dir, new_dentry,
+					  false);
+	if (error)
+		return error;
+
+	if (IS_APPEND(source) || IS_IMMUTABLE(source))
+		return -EPERM;
+	/*
+	 * Updating the link count will likely cause i_uid and i_gid to
+	 * be written back improperly if their true value is unknown to
+	 * the vfs.
+	 */
+	if (HAS_UNMAPPED_ID(rd->mnt_idmap, source))
+		return -EPERM;
+	if (!new_dir->i_op->rename)
+		return -EPERM;
+
+	error = security_inode_link(rd->mnt_idmap, old_dentry, new_dir,
+				    new_dentry);
+	if (error)
+		return error;
+	if (target) {
+		error = security_inode_unlink(new_dir, new_dentry);
+		if (error)
+			return error;
+	}
+
+	dget(new_dentry);
+	lock_two_nondirectories(source, target);
+
+	error = -EPERM;
+	if (IS_SWAPFILE(source) || (target && IS_SWAPFILE(target)))
+		goto out;
+
+	error = -EBUSY;
+	if (is_local_mountpoint(old_dentry) || is_local_mountpoint(new_dentry))
+		goto out;
+
+	/* Somebody else may have given the tmpfile a name in the meantime. */
+	error = -EINVAL;
+	if (source->i_nlink)
+		goto out;
+	/* Make sure we don't allow giving a name to an unlinked file */
+	error = -ENOENT;
+	if (!(inode_state_read_once(source) & I_LINKABLE))
+		goto out;
+
+	error = try_break_deleg(new_dir, LEASE_BREAK_DIR_CREATE,
+				delegated_inode);
+	if (error)
+		goto out;
+	error = try_break_deleg(source, 0, delegated_inode);
+	if (error)
+		goto out;
+	if (target) {
+		error = try_break_deleg(target, 0, delegated_inode);
+		if (error)
+			goto out;
+	}
+	error = new_dir->i_op->rename(rd->mnt_idmap, d_inode(rd->old_parent),
+				      old_dentry, new_dir, new_dentry,
+				      rd->flags);
+	if (error)
+		goto out;
+
+	spin_lock(&source->i_lock);
+	inode_state_clear(source, I_LINKABLE);
+	spin_unlock(&source->i_lock);
+
+	if (target) {
+		dont_mount(new_dentry);
+		detach_mounts(new_dentry);
+	}
+	if (!(new_dir->i_sb->s_type->fs_flags & FS_RENAME_DOES_D_MOVE))
+		d_move(old_dentry, new_dentry);
+out:
+	unlock_two_nondirectories(source, target);
+	dput(new_dentry);
+	if (!error)
+		fsnotify_move_tmpfile(new_dir, target, old_dentry);
+
+	return error;
+}
+
 /**
  * vfs_rename - rename a filesystem object
  * @rd:		pointer to &struct renamedata info
@@ -6071,6 +6190,10 @@ SYSCALL_DEFINE2(link, const char __user *, oldname, const char __user *, newname
  * Alternatively, a caller may pass NULL for delegated_inode.  This may
  * be appropriate for callers that expect the underlying filesystem not
  * to be NFS exported.
+ *
+ * If %RENAME_TMPFILE is set in @rd->flags, the source is a tmpfile that was
+ * never linked and that is given its first name, see start_renaming_dentry().
+ * The only other flag that may be set in that case is %RENAME_NOREPLACE.
  *
  * The worst of all namespace operations - renaming directory. "Perverted"
  * doesn't even start to describe it. Somebody in UCB had a heck of a trip...
@@ -6117,6 +6240,9 @@ int vfs_rename(struct renamedata *rd)
 	unsigned max_links = new_dir->i_sb->s_max_links;
 	struct name_snapshot old_name;
 	bool lock_old_subdir, lock_new_subdir;
+
+	if (flags & RENAME_TMPFILE)
+		return vfs_rename_tmpfile(rd);
 
 	if (source == target)
 		return 0;

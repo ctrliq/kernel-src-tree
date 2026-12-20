@@ -1801,6 +1801,18 @@ struct renamedata {
 	unsigned int flags;
 } __randomize_layout;
 
+/*
+ * Kernel-internal rename flag, never set by userspace.  It shares the flag
+ * word of struct renamedata and of ->rename() with the RENAME_* flags from
+ * <uapi/linux/fs.h>.
+ *
+ * RENAME_TMPFILE: the source is an O_TMPFILE file that has never been linked.
+ * It has no directory entry that could be removed, the rename only gives it
+ * its first name.  The parent of the source dentry is merely the directory
+ * that the file was created in.
+ */
+#define RENAME_TMPFILE		(1U << 31)
+
 int vfs_rename(struct renamedata *);
 
 static inline int vfs_whiteout(const struct mnt_idmap *idmap,

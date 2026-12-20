@@ -535,6 +535,15 @@ otherwise noted.
 	(2) RENAME_EXCHANGE: exchange source and target.  Both must
 	exist; this is checked by the VFS.  Unlike plain rename, source
 	and target may be of different type.
+	(3) RENAME_TMPFILE: the source is a regular file that was
+	created by the tmpfile() method and that has never been linked
+	since.  It has no directory entry that needs to be removed and
+	the old parent directory must be ignored, it is merely the
+	directory that the file was created in.  The filesystem has to
+	add the directory entry for the source, replacing the target if
+	it exists, and raise the link count of the source from zero to
+	one, all in one atomic step.  This flag is kernel-internal and
+	may only be combined with RENAME_NOREPLACE.
 
 ``get_link``
 	called by the VFS to follow a symbolic link to the inode it
