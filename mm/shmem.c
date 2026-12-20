@@ -4268,6 +4268,40 @@ static int shmem_whiteout(const struct mnt_idmap *idmap,
 }
 
 /*
+ * Give an O_TMPFILE file that was never linked its first name.  The VFS moves
+ * old_dentry to that name afterwards, so it takes over the directory offset
+ * of new_dentry and becomes the directory entry that has to stay pinned.
+ */
+static int shmem_rename_tmpfile(struct dentry *old_dentry,
+				struct inode *new_dir,
+				struct dentry *new_dentry)
+{
+	struct inode *inode = d_inode(old_dentry);
+	int error;
+
+	error = simple_offset_add(shmem_get_offset_ctx(new_dir), new_dentry);
+	if (unlikely(error) && error != -EBUSY)
+		return error;
+
+	/* old_dentry has no directory offset yet that had to be removed. */
+	simple_offset_rename(new_dir, old_dentry, new_dir, new_dentry);
+	if (d_really_is_positive(new_dentry))
+		(void) shmem_unlink(new_dir, new_dentry);
+
+	/*
+	 * As in shmem_link(), the first link of an O_TMPFILE file does not
+	 * reserve an inode: that was done when the file was created.
+	 */
+	new_dir->i_size += BOGO_DIRENT_SIZE;
+	inode_set_mtime_to_ts(new_dir,
+			      inode_set_ctime_to_ts(new_dir, inode_set_ctime_current(inode)));
+	inode_inc_iversion(new_dir);
+	inc_nlink(inode);
+	d_persist_tmpfile(old_dentry);
+	return 0;
+}
+
+/*
  * The VFS layer already does all the dentry stuff for rename,
  * we just have to decrement the usage count for the target if
  * it exists so that the VFS layer correctly free's it when it
@@ -4283,8 +4317,12 @@ static int shmem_rename2(const struct mnt_idmap *idmap,
 	bool had_offset = false;
 	int error;
 
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT |
+		      RENAME_TMPFILE))
 		return -EINVAL;
+
+	if (flags & RENAME_TMPFILE)
+		return shmem_rename_tmpfile(old_dentry, new_dir, new_dentry);
 
 	if (flags & RENAME_EXCHANGE)
 		return simple_offset_rename_exchange(old_dir, old_dentry,
