@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include <ftw.h>
 #include <grp.h>
 #include <linux/limits.h>
 #include <sched.h>
@@ -438,6 +439,28 @@ out_close:
 	close(fd_socket[0]);
 	close(fd_socket[1]);
 	return fret;
+}
+
+static int remove_entry(const char *path, const struct stat *st, int type,
+			struct FTW *ftw)
+{
+	return remove(path);
+}
+
+/* Remove @path and everything below it, without following symlinks. */
+int remove_tree(const char *path)
+{
+	return nftw(path, remove_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+/* Return the link count of the file @fd, or -1 on error. */
+int nlink_count(int fd)
+{
+	struct stat st;
+
+	if (fstat(fd, &st))
+		return -1;
+	return st.st_nlink;
 }
 
 int write_file(const char *path, const char *val)

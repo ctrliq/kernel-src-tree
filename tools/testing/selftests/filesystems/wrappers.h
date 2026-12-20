@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <linux/types.h>
 #include <linux/mount.h>
+#include <linux/openat2.h>
 #include <sys/syscall.h>
 
 #ifndef STATX_MNT_ID_UNIQUE
@@ -108,6 +109,35 @@ static inline int sys_move_mount(int from_dfd, const char *from_pathname,
 static inline int sys_open_tree(int dfd, const char *filename, unsigned int flags)
 {
 	return syscall(__NR_open_tree, dfd, filename, flags);
+}
+
+#ifndef O_EMPTYPATH
+#define O_EMPTYPATH		(1 << 26)	/* allow empty path */
+#endif
+
+static inline int sys_openat2(int dfd, const char *path, struct open_how *how)
+{
+	return syscall(__NR_openat2, dfd, path, how, sizeof(*how));
+}
+
+#ifndef AT_SOURCE_EMPTY_PATH
+#define AT_SOURCE_EMPTY_PATH	0x1000	/* Empty source path permitted */
+#endif
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE	(1 << 0)
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE		(1 << 1)
+#endif
+#ifndef RENAME_WHITEOUT
+#define RENAME_WHITEOUT		(1 << 2)
+#endif
+
+static inline int sys_renameat2(int olddfd, const char *oldpath, int newdfd,
+				const char *newpath, unsigned int flags)
+{
+	return syscall(__NR_renameat2, olddfd, oldpath, newdfd, newpath, flags);
 }
 
 static inline int openat_o_mkdir(int dfd, const char *pathname,

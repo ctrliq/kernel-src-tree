@@ -47,6 +47,8 @@ static inline bool switch_userns(int fd, uid_t uid, gid_t gid, bool drop_caps)
 
 extern int wait_for_pid(pid_t pid);
 extern int write_file(const char *path, const char *val);
+extern int remove_tree(const char *path);
+extern int nlink_count(int fd);
 extern uint64_t get_unique_mnt_id(const char *path);
 
 #endif /* __IDMAP_UTILS_H */
