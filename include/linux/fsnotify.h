@@ -284,6 +284,33 @@ static inline void fsnotify_move(struct inode *old_dir, struct inode *new_dir,
 }
 
 /*
+ * fsnotify_move_tmpfile - an unlinked tmpfile was given its first name
+ *
+ * This is the destination half of fsnotify_move(). The tmpfile had no name
+ * that FS_MOVED_FROM or FS_RENAME could be reported for.
+ */
+static inline void fsnotify_move_tmpfile(struct inode *new_dir,
+					 struct inode *target,
+					 struct dentry *moved)
+{
+	struct inode *source = moved->d_inode;
+	struct fsnotify_rename_data rd = {
+		.moved = moved,
+		.target = target,
+	};
+
+	fsnotify_name(FS_MOVED_TO, &rd, FSNOTIFY_EVENT_RENAME,
+		      new_dir, &moved->d_name, fsnotify_get_cookie());
+
+	if (target)
+		fsnotify_link_count(target);
+	/* The link count of the tmpfile went from zero to one. */
+	fsnotify_link_count(source);
+	fsnotify_inode(source, FS_MOVE_SELF);
+	audit_inode_child(new_dir, moved, AUDIT_TYPE_CHILD_CREATE);
+}
+
+/*
  * fsnotify_inode_delete - and inode is being evicted from cache, clean up is needed
  */
 static inline void fsnotify_inode_delete(struct inode *inode)
