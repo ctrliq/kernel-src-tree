@@ -3609,6 +3609,26 @@ void d_tmpfile(struct file *file, struct inode *inode)
 }
 EXPORT_SYMBOL(d_tmpfile);
 
+/**
+ * d_persist_tmpfile - make the dentry of a tmpfile persistent
+ * @dentry: dentry that was set up by d_tmpfile()
+ *
+ * For filesystems that keep their directory entries in the dcache: pin the
+ * dentry of a tmpfile that ->rename() with %RENAME_TMPFILE gives its first
+ * name.  d_make_persistent() can't be used for that, the dentry is positive
+ * already.  The pin is dropped with d_make_discardable() again.
+ */
+void d_persist_tmpfile(struct dentry *dentry)
+{
+	spin_lock(&dentry->d_lock);
+	WARN_ON(d_really_is_negative(dentry));
+	WARN_ON(dentry->d_flags & DCACHE_PERSISTENT);
+	dentry->d_flags |= DCACHE_PERSISTENT;
+	dget_dlock(dentry);
+	spin_unlock(&dentry->d_lock);
+}
+EXPORT_SYMBOL(d_persist_tmpfile);
+
 /*
  * Obtain inode number of the parent dentry.
  */
