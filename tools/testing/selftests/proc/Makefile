@@ -3,6 +3,8 @@ CFLAGS += -Wall -O2 -Wno-unused-function
 CFLAGS += $(TOOLS_INCLUDES)
 LDFLAGS += -pthread
 
+LOCAL_HDRS += ../filesystems/wrappers.h
+
 TEST_GEN_PROGS :=
 TEST_GEN_PROGS += fd-001-lookup
 TEST_GEN_PROGS += fd-002-posix-eq

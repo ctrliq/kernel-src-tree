@@ -1567,7 +1567,7 @@ TEST_F(mount_setattr, open_tree_detached)
 	ASSERT_EQ(statx(fd_tree_subdir, "B/BB", 0, 0, &stx), 0);
 	ASSERT_TRUE(stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
 
-	ASSERT_EQ(move_mount(fd_tree_subdir, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree_subdir, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 	/*
 	 * /tmp/target1          testing tmpfs
 	 * `-/tmp/target1/B      testing tmpfs
@@ -1580,7 +1580,7 @@ TEST_F(mount_setattr, open_tree_detached)
 	ASSERT_EQ(statx(-EBADF, "/tmp/target1/B/BB", 0, 0, &stx), 0);
 	ASSERT_TRUE(stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
 
-	ASSERT_EQ(move_mount(fd_tree_base, "", -EBADF, "/tmp/target2", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree_base, "", -EBADF, "/tmp/target2", MOVE_MOUNT_F_EMPTY_PATH), 0);
 	/*
 	 * /tmp/target2                   testing tmpfs
 	 * |-/tmp/target2/A               testing tmpfs
@@ -1804,11 +1804,11 @@ TEST_F(mount_setattr, mount_detached_mount_on_detached_mount_then_close)
 	 * /mnt   testing tmpfs
 	 * `-/mnt testing tmpfs
 	 */
-	ASSERT_EQ(move_mount(fd_tree_subdir, "", fd_tree_base, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree_subdir, "", fd_tree_base, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
 	ASSERT_EQ(statx(fd_tree_subdir, "", AT_EMPTY_PATH, 0, &stx), 0);
 	ASSERT_TRUE(stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
 
-	ASSERT_NE(move_mount(fd_tree_subdir, "", fd_tree_base, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
+	ASSERT_NE(sys_move_mount(fd_tree_subdir, "", fd_tree_base, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
 
 	EXPECT_EQ(close(fd_tree_base), 0);
 	EXPECT_EQ(close(fd_tree_subdir), 0);
@@ -1845,15 +1845,15 @@ TEST_F(mount_setattr, mount_detached_mount_on_detached_mount_and_attach)
 	 * /mnt   testing tmpfs
 	 * `-/mnt testing tmpfs
 	 */
-	ASSERT_EQ(move_mount(fd_tree_subdir, "", fd_tree_base, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree_subdir, "", fd_tree_base, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
 	ASSERT_EQ(statx(fd_tree_subdir, "", AT_EMPTY_PATH, STATX_MNT_ID_UNIQUE, &stx), 0);
 	ASSERT_TRUE(stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
 	ASSERT_TRUE(stx.stx_mask & STATX_MNT_ID_UNIQUE);
 	mnt_id = stx.stx_mnt_id;
 
-	ASSERT_NE(move_mount(fd_tree_subdir, "", fd_tree_base, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
+	ASSERT_NE(sys_move_mount(fd_tree_subdir, "", fd_tree_base, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
 
-	ASSERT_EQ(move_mount(fd_tree_base, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree_base, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 	ASSERT_EQ(statx(-EBADF, "/tmp/target1", 0, STATX_MNT_ID_UNIQUE, &stx), 0);
 	ASSERT_TRUE(stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
 	ASSERT_TRUE(stx.stx_mask & STATX_MNT_ID_UNIQUE);
@@ -1874,7 +1874,7 @@ TEST_F(mount_setattr, move_mount_detached_fail)
 	ASSERT_GE(fd_tree_base, 0);
 
 	/* Attach the mount to the caller's mount namespace. */
-	ASSERT_EQ(move_mount(fd_tree_base, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree_base, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 
 	ASSERT_EQ(statx(fd_tree_base, "A", 0, 0, &stx), 0);
 	ASSERT_FALSE(stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
@@ -1887,7 +1887,7 @@ TEST_F(mount_setattr, move_mount_detached_fail)
 	ASSERT_FALSE(stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
 
 	/* Not allowed to move an attached mount to a detached mount. */
-	ASSERT_NE(move_mount(fd_tree_base, "", fd_tree_subdir, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
+	ASSERT_NE(sys_move_mount(fd_tree_base, "", fd_tree_subdir, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
 	ASSERT_EQ(errno, EINVAL);
 
 	EXPECT_EQ(close(fd_tree_base), 0);
@@ -1910,7 +1910,7 @@ TEST_F(mount_setattr, attach_detached_mount_then_umount_then_close)
 	ASSERT_TRUE(stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
 
 	/* Attach the mount to the caller's mount namespace. */
-	ASSERT_EQ(move_mount(fd_tree, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 
 	ASSERT_EQ(statx(-EBADF, "/tmp/target1", 0, 0, &stx), 0);
 	ASSERT_TRUE(stx.stx_attributes & STATX_ATTR_MOUNT_ROOT);
@@ -1964,7 +1964,7 @@ TEST_F(mount_setattr, mount_detached1_onto_detached2_then_close_detached1_then_m
 	 *       `-""/AA/B      testing tmpfs
 	 *         `-""/AA/B/BB testing tmpfs
 	 */
-	ASSERT_EQ(move_mount(fd_tree1, "", fd_tree2, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree1, "", fd_tree2, "", MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH), 0);
 
 	/*
 	 * The source detached mount tree @fd_tree1 is now an attached
@@ -1975,7 +1975,7 @@ TEST_F(mount_setattr, mount_detached1_onto_detached2_then_close_detached1_then_m
 	 * allow attaching the root of an anonymous mount tree, not
 	 * random bits and pieces. Verify that the kernel enforces this.
 	 */
-	ASSERT_NE(move_mount(fd_tree1, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_NE(sys_move_mount(fd_tree1, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 
 	/*
 	 * Closing the source detached mount tree must not unmount and
@@ -1998,7 +1998,7 @@ TEST_F(mount_setattr, mount_detached1_onto_detached2_then_close_detached1_then_m
 	 *       `-/tmp/target1/AA/B      testing tmpfs
 	 *         `-/tmp/target1/AA/B/BB testing tmpfs
 	 */
-	ASSERT_EQ(move_mount(fd_tree2, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree2, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 	EXPECT_EQ(close(fd_tree2), 0);
 }
 
@@ -2037,13 +2037,13 @@ TEST_F(mount_setattr, two_detached_mounts_referring_to_same_anonymous_mount_name
 	 *     `-/tmp/target1/AA/B      testing tmpfs
 	 *       `-/tmp/target1/AA/B/BB testing tmpfs
 	 */
-	ASSERT_EQ(move_mount(fd_tree2, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree2, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 
 	/*
 	 * This must fail as this would mean adding the same mount tree
 	 * into the same mount tree.
 	 */
-	ASSERT_NE(move_mount(fd_tree1, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_NE(sys_move_mount(fd_tree1, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 }
 
 TEST_F(mount_setattr, two_detached_subtrees_of_same_anonymous_mount_namespace)
@@ -2077,9 +2077,9 @@ TEST_F(mount_setattr, two_detached_subtrees_of_same_anonymous_mount_namespace)
 	 * This must fail as it is only possible to attach the root of a
 	 * detached mount tree.
 	 */
-	ASSERT_NE(move_mount(fd_tree2, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_NE(sys_move_mount(fd_tree2, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 
-	ASSERT_EQ(move_mount(fd_tree1, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
+	ASSERT_EQ(sys_move_mount(fd_tree1, "", -EBADF, "/tmp/target1", MOVE_MOUNT_F_EMPTY_PATH), 0);
 }
 
 TEST_F(mount_setattr, detached_tree_propagation)

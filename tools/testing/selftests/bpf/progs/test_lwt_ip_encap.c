@@ -10,6 +10,16 @@ struct grehdr {
 	__be16 protocol;
 };
 
+/*
+ * Local copy of struct vxlanhdr (include/net/vxlan.h). It is only in
+ * vmlinux.h when CONFIG_VXLAN=y; with CONFIG_VXLAN=m its BTF lives in
+ * vxlan.ko and the build fails with an incomplete type.
+ */
+struct vxlanhdr___local {
+	__be32 vx_flags;
+	__be32 vx_vni;
+};
+
 SEC("encap_gre")
 int bpf_lwt_encap_gre(struct __sk_buff *skb)
 {
@@ -102,7 +112,7 @@ int bpf_lwt_encap_vxlan(struct __sk_buff *skb)
 	struct encap_hdr {
 		struct iphdr    iph;
 		struct udphdr   udph;
-		struct vxlanhdr vxh;
+		struct vxlanhdr___local vxh;
 		struct ethhdr   eth;
 	} __attribute__((__packed__)) hdr;
 	int err;
@@ -149,7 +159,7 @@ int bpf_lwt_encap_vxlan6(struct __sk_buff *skb)
 	struct encap_hdr {
 		struct ipv6hdr  ip6hdr;
 		struct udphdr   udph;
-		struct vxlanhdr vxh;
+		struct vxlanhdr___local vxh;
 		struct ethhdr   eth;
 	} __attribute__((__packed__)) hdr;
 	int err;
