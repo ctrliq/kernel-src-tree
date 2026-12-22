@@ -4,9 +4,11 @@
 # Runs a set of tests in a given subdirectory.
 export skip_rc=4
 export timeout_rc=124
+export pass_rc=0
 export logfile=/dev/stdout
 export per_test_logging=
 export RUN_IN_NETNS=
+export per_test_timing=
 
 # Defaults for "settings" file fields:
 # "timeout" how many seconds to let each test run before running
@@ -42,6 +44,16 @@ tap_timeout()
 	else
 		$1
 	fi
+}
+
+# Print the system uptime in hundredths of a second.
+uptime_cs()
+{
+	local up idle
+
+	read up idle < /proc/uptime
+	# Prefix the fraction with 1 so that a leading 0 isn't parsed as octal.
+	echo $((${up%.*} * 100 + 1${up#*.} - 100))
 }
 
 run_one()
@@ -128,19 +140,34 @@ run_one()
 			fi
 		fi
 		cd `dirname $TEST` > /dev/null
-		((((( tap_timeout "$cmd" 2>&1; echo $? >&3) |
+		if [ -n "$per_test_timing" ]; then
+			start=$(uptime_cs)
+		fi
+		(((( tap_timeout "$cmd" 2>&1; echo $? >&3) |
 			tap_prefix >&4) 3>&1) |
-			(read xs; exit $xs)) 4>>"$logfile" &&
-		echo "ok $test_num $TEST_HDR_MSG") ||
-		(rc=$?;	\
-		if [ $rc -eq $skip_rc ]; then	\
-			echo "ok $test_num $TEST_HDR_MSG # SKIP"
-		elif [ $rc -eq $timeout_rc ]; then \
-			echo "#"
-			echo "not ok $test_num $TEST_HDR_MSG # TIMEOUT $kselftest_timeout seconds"
-		else
-			echo "not ok $test_num $TEST_HDR_MSG # exit=$rc"
-		fi)
+			(read xs; exit $xs)) 4>>"$logfile"
+		rc=$?
+		# A test that timed out may have been killed in the middle of
+		# printing a line. Terminate it, so that what is printed next
+		# doesn't end up on that line.
+		if [ "$rc" -eq "$timeout_rc" ]; then
+			echo "#" >> "$logfile"
+		fi
+		if [ -n "$per_test_timing" ]; then
+			elapsed=$(($(uptime_cs) - start))
+			printf '# time: %d.%02ds\n' \
+				$((elapsed / 100)) $((elapsed % 100))
+		fi
+		case "$rc" in
+		"$pass_rc")
+			echo "ok $test_num $TEST_HDR_MSG";;
+		"$skip_rc")
+			echo "ok $test_num $TEST_HDR_MSG # SKIP";;
+		"$timeout_rc")
+			echo "not ok $test_num $TEST_HDR_MSG # TIMEOUT $kselftest_timeout seconds";;
+		*)
+			echo "not ok $test_num $TEST_HDR_MSG # exit=$rc";;
+		esac
 		cd - >/dev/null
 	fi
 }
@@ -152,6 +179,7 @@ in_netns()
 		BASE_DIR=$BASE_DIR
 		source $BASE_DIR/kselftest/runner.sh
 		logfile=$logfile
+		per_test_timing=$per_test_timing 
 		run_one $DIR $TEST $test_num
 	EOF
 }
