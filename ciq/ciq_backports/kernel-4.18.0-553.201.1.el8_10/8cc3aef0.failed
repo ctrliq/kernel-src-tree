@@ -1,0 +1,481 @@
+tcp: Do not allow buggy transitions between ehash and lhash2.
+
+jira KERNEL-2105
+cve CVE-2026-143204
+Rebuild_History Non-Buildable kernel-4.18.0-553.201.1.el8_10
+commit-author Kuniyuki Iwashima <kuniyu@google.com>
+commit 8cc3aef0cb198049805ecc061a2cc7b79b0ae43e
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.201.1.el8_10/8cc3aef0.failed
+
+The following state transitions have long been a playground for
+syzbot, and recently AI joined in, reporting a lot more bugs.
+
+  * listen() + shutdown() + connect()
+  * connect() + connect(AF_UNSPEC) + listen()
+
+All the fix attempts would add more code to the fast path, which
+is not worth it.
+
+Instead of playing whack-a-mole with these edge-case bugs,
+let's disallow these transitions.
+
+Note that unhashed_state is placed in the 4-byte hole after
+icsk_pmtu_cookie.
+
+  $ pahole -C inet_connection_sock vmlinux
+  struct inet_connection_sock {
+  ...
+	__u32                      icsk_pmtu_cookie;     /*  1208     4 */
+	unsigned char              unhashed_state;       /*  1212     1 */
+
+	/* XXX 3 bytes hole, try to pack */
+
+	Reported-by: Kyle Zeng <kylebot@openai.com>
+Closes: https://lore.kernel.org/netdev/20260731140512.566464-1-david.lee@trailofbits.com/
+	Reported-by: Michal Luczaj <mhal@rbox.co>
+Closes: https://lore.kernel.org/netdev/20260803-sockmap-lookup-tcp-leak-v2-0-306e025bfe66@rbox.co/
+	Reported-by: Hyunwoo Kim <imv4bel@gmail.com>
+Closes: https://lore.kernel.org/netdev/20260824033331.1084971-1-imv4bel@gmail.com/
+	Signed-off-by: Kuniyuki Iwashima <kuniyu@google.com>
+Link: https://patch.msgid.link/20260904033543.2635540-2-kuniyu@google.com
+	Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 8cc3aef0cb198049805ecc061a2cc7b79b0ae43e)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	net/ipv4/inet_connection_sock.c
+#	net/ipv4/inet_hashtables.c
+diff --cc net/ipv4/inet_connection_sock.c
+index 0f640107aa6c,560ca861b6d0..000000000000
+--- a/net/ipv4/inet_connection_sock.c
++++ b/net/ipv4/inet_connection_sock.c
+@@@ -878,40 -1206,62 +878,64 @@@ struct sock *inet_csk_clone_lock(const 
+  				 const gfp_t priority)
+  {
+  	struct sock *newsk = sk_clone_lock(sk, priority);
+ -	struct inet_connection_sock *newicsk;
+ -	const struct inet_request_sock *ireq;
+ -	struct inet_sock *newinet;
+  
+ -	if (!newsk)
+ -		return NULL;
+ +	if (newsk) {
+ +		struct inet_connection_sock *newicsk = inet_csk(newsk);
+  
+ -	newicsk = inet_csk(newsk);
+ -	newinet = inet_sk(newsk);
+ -	ireq = inet_rsk(req);
+ +		inet_sk_set_state(newsk, TCP_SYN_RECV);
+ +		newicsk->icsk_bind_hash = NULL;
+  
+ -	newicsk->icsk_bind_hash = NULL;
+ -	newicsk->icsk_bind2_hash = NULL;
+ +		inet_sk(newsk)->inet_dport = inet_rsk(req)->ir_rmt_port;
+ +		inet_sk(newsk)->inet_num = inet_rsk(req)->ir_num;
+ +		inet_sk(newsk)->inet_sport = htons(inet_rsk(req)->ir_num);
+  
+ -	newinet->inet_dport = ireq->ir_rmt_port;
+ -	newinet->inet_num = ireq->ir_num;
+ -	newinet->inet_sport = htons(ireq->ir_num);
+ +		/* listeners have SOCK_RCU_FREE, not the children */
+ +		sock_reset_flag(newsk, SOCK_RCU_FREE);
+  
+ -	newsk->sk_bound_dev_if = ireq->ir_iif;
+ +		inet_sk(newsk)->mc_list = NULL;
+  
+ -	newsk->sk_daddr = ireq->ir_rmt_addr;
+ -	newsk->sk_rcv_saddr = ireq->ir_loc_addr;
+ -	newinet->inet_saddr = ireq->ir_loc_addr;
+ +		newsk->sk_mark = inet_rsk(req)->ir_mark;
+ +		atomic64_set(&newsk->sk_cookie,
+ +			     atomic64_read(&inet_rsk(req)->ir_cookie));
+  
+ -#if IS_ENABLED(CONFIG_IPV6)
+ -	newsk->sk_v6_daddr = ireq->ir_v6_rmt_addr;
+ -	newsk->sk_v6_rcv_saddr = ireq->ir_v6_loc_addr;
+ -#endif
+ +		newicsk->icsk_retransmits = 0;
+ +		newicsk->icsk_backoff	  = 0;
+ +		newicsk->icsk_probes_out  = 0;
+  
+ -	/* listeners have SOCK_RCU_FREE, not the children */
+ -	sock_reset_flag(newsk, SOCK_RCU_FREE);
+ +		/* Deinitialize accept_queue to trap illegal accesses. */
+ +		memset(&newicsk->icsk_accept_queue, 0, sizeof(newicsk->icsk_accept_queue));
+  
+++<<<<<<< HEAD
+ +		inet_clone_ulp(req, newsk, priority);
+++=======
++ 	inet_sk(newsk)->mc_list = NULL;
++ 
++ 	newsk->sk_mark = inet_rsk(req)->ir_mark;
++ 	atomic64_set(&newsk->sk_cookie,
++ 		     atomic64_read(&inet_rsk(req)->ir_cookie));
++ 
++ 	newicsk->icsk_retransmits = 0;
++ 	newicsk->icsk_backoff	  = 0;
++ 	newicsk->icsk_probes_out  = 0;
++ 	newicsk->icsk_probes_tstamp = 0;
++ 
++ 	/* Deinitialize accept_queue to trap illegal accesses. */
++ 	memset(&newicsk->icsk_accept_queue, 0,
++ 	       sizeof(newicsk->icsk_accept_queue));
++ 
++ 	newicsk->unhashed_state = 0;
++ 	inet_sk_set_state(newsk, TCP_SYN_RECV);
++ 
++ 	inet_clone_ulp(req, newsk, priority);
++ 
++ 	security_inet_csk_clone(newsk, req);
+++>>>>>>> 8cc3aef0cb19 (tcp: Do not allow buggy transitions between ehash and lhash2.)
+  
+ +		security_inet_csk_clone(newsk, req);
+ +	}
+  	return newsk;
+  }
+ +EXPORT_SYMBOL_GPL(inet_csk_clone_lock);
+  
+  /*
+   * At this point, there should be no process reference to this
+diff --cc net/ipv4/inet_hashtables.c
+index 9328d54395cf,5abcb0debb27..000000000000
+--- a/net/ipv4/inet_hashtables.c
++++ b/net/ipv4/inet_hashtables.c
+@@@ -675,22 -780,39 +675,31 @@@ static int inet_reuseport_add_sock(stru
+  	return reuseport_alloc(sk, inet_rcv_saddr_any(sk));
+  }
+  
+ -int inet_hash(struct sock *sk)
+ +int __inet_hash(struct sock *sk, struct sock *osk)
+  {
+ -	struct inet_hashinfo *hashinfo = tcp_get_hashinfo(sk);
+ -	struct inet_listen_hashbucket *ilb2;
+ +	struct inet_hashinfo *hashinfo = sk->sk_prot->h.hashinfo;
+ +	struct inet_listen_hashbucket *ilb;
+  	int err = 0;
+  
+ -	if (sk->sk_state == TCP_CLOSE)
+ -		return 0;
+ -
+  	if (sk->sk_state != TCP_LISTEN) {
+ -		local_bh_disable();
+ -		inet_ehash_nolisten(sk, NULL, NULL);
+ -		local_bh_enable();
+ +		inet_ehash_nolisten(sk, osk, NULL);
+  		return 0;
+  	}
+ -
+ -#if IS_ENABLED(CONFIG_IPV6)
+ -	if (sk->sk_family == AF_INET6)
+ -		inet6_init_ehash_secret();
+ -#endif
+ -	inet_init_ehash_secret();
+ -
+  	WARN_ON(!sk_unhashed(sk));
+++<<<<<<< HEAD
+ +	ilb = &hashinfo->listening_hash[inet_sk_listen_hashfn(sk)];
+++=======
++ 
++ 	if (unlikely(inet_csk(sk)->unhashed_state &&
++ 		     inet_csk(sk)->unhashed_state != TCP_LISTEN))
++ 		return -EINVAL;
++ 
++ 	ilb2 = inet_lhash2_bucket_sk(hashinfo, sk);
+++>>>>>>> 8cc3aef0cb19 (tcp: Do not allow buggy transitions between ehash and lhash2.)
+  
+ -	spin_lock(&ilb2->lock);
+ +	spin_lock(&ilb->lock);
+  	if (sk->sk_reuseport) {
+ -		err = inet_reuseport_add_sock(sk, ilb2);
+ +		err = inet_reuseport_add_sock(sk, ilb);
+  		if (err)
+  			goto unlock;
+  	}
+@@@ -733,30 -836,201 +742,37 @@@ void inet_unhash(struct sock *sk
+  	if (sk_unhashed(sk))
+  		return;
+  
+++<<<<<<< HEAD
+++=======
++ 	sock_rps_delete_flow(sk);
++ 
++ 	inet_csk(sk)->unhashed_state = sk->sk_state;
++ 
+++>>>>>>> 8cc3aef0cb19 (tcp: Do not allow buggy transitions between ehash and lhash2.)
+  	if (sk->sk_state == TCP_LISTEN) {
+ -		struct inet_listen_hashbucket *ilb2;
+ -
+ -		ilb2 = inet_lhash2_bucket_sk(hashinfo, sk);
+ -		/* Don't disable bottom halves while acquiring the lock to
+ -		 * avoid circular locking dependency on PREEMPT_RT.
+ -		 */
+ -		spin_lock(&ilb2->lock);
+ -		if (rcu_access_pointer(sk->sk_reuseport_cb))
+ -			reuseport_stop_listen_sock(sk);
+ -
+ -		__sk_nulls_del_node_init_rcu(sk);
+ -		sock_prot_inuse_add(sock_net(sk), sk->sk_prot, -1);
+ -		spin_unlock(&ilb2->lock);
+ +		ilb = &hashinfo->listening_hash[inet_sk_listen_hashfn(sk)];
+ +		lock = &ilb->lock;
+  	} else {
+ -		spinlock_t *lock = inet_ehash_lockp(hashinfo, sk->sk_hash);
+ -
+ -		spin_lock_bh(lock);
+ -		__sk_nulls_del_node_init_rcu(sk);
+ -		sock_prot_inuse_add(sock_net(sk), sk->sk_prot, -1);
+ -		spin_unlock_bh(lock);
+ -	}
+ -}
+ -
+ -static bool inet_bind2_bucket_match(const struct inet_bind2_bucket *tb,
+ -				    const struct net *net, unsigned short port,
+ -				    int l3mdev, const struct sock *sk)
+ -{
+ -	if (!net_eq(ib2_net(tb), net) || tb->port != port ||
+ -	    tb->l3mdev != l3mdev)
+ -		return false;
+ -
+ -	return inet_bind2_bucket_addr_match(tb, sk);
+ -}
+ -
+ -bool inet_bind2_bucket_match_addr_any(const struct inet_bind2_bucket *tb, const struct net *net,
+ -				      unsigned short port, int l3mdev, const struct sock *sk)
+ -{
+ -	if (!net_eq(ib2_net(tb), net) || tb->port != port ||
+ -	    tb->l3mdev != l3mdev)
+ -		return false;
+ -
+ -#if IS_ENABLED(CONFIG_IPV6)
+ -	if (tb->addr_type == IPV6_ADDR_ANY)
+ -		return true;
+ -
+ -	if (tb->addr_type != IPV6_ADDR_MAPPED)
+ -		return false;
+ -
+ -	if (sk->sk_family == AF_INET6 &&
+ -	    !ipv6_addr_v4mapped(&sk->sk_v6_rcv_saddr))
+ -		return false;
+ -#endif
+ -	return tb->rcv_saddr == 0;
+ -}
+ -
+ -/* The socket's bhash2 hashbucket spinlock must be held when this is called */
+ -struct inet_bind2_bucket *
+ -inet_bind2_bucket_find(const struct inet_bind_hashbucket *head, const struct net *net,
+ -		       unsigned short port, int l3mdev, const struct sock *sk)
+ -{
+ -	struct inet_bind2_bucket *bhash2 = NULL;
+ -
+ -	inet_bind_bucket_for_each(bhash2, &head->chain)
+ -		if (inet_bind2_bucket_match(bhash2, net, port, l3mdev, sk))
+ -			break;
+ -
+ -	return bhash2;
+ -}
+ -
+ -struct inet_bind_hashbucket *
+ -inet_bhash2_addr_any_hashbucket(const struct sock *sk, const struct net *net, int port)
+ -{
+ -	struct inet_hashinfo *hinfo = tcp_get_hashinfo(sk);
+ -	u32 hash;
+ -
+ -#if IS_ENABLED(CONFIG_IPV6)
+ -	if (sk->sk_family == AF_INET6)
+ -		hash = ipv6_portaddr_hash(net, &in6addr_any, port);
+ -	else
+ -#endif
+ -		hash = ipv4_portaddr_hash(net, 0, port);
+ -
+ -	return &hinfo->bhash2[hash & (hinfo->bhash_size - 1)];
+ -}
+ -
+ -static void inet_update_saddr(struct sock *sk, void *saddr, int family)
+ -{
+ -	if (family == AF_INET) {
+ -		inet_sk(sk)->inet_saddr = *(__be32 *)saddr;
+ -		sk_rcv_saddr_set(sk, inet_sk(sk)->inet_saddr);
+ -	}
+ -#if IS_ENABLED(CONFIG_IPV6)
+ -	else {
+ -		sk->sk_v6_rcv_saddr = *(struct in6_addr *)saddr;
+ -	}
+ -#endif
+ -}
+ -
+ -static int __inet_bhash2_update_saddr(struct sock *sk, void *saddr, int family, bool reset)
+ -{
+ -	struct inet_hashinfo *hinfo = tcp_get_hashinfo(sk);
+ -	struct inet_bind_hashbucket *head, *head2;
+ -	struct inet_bind2_bucket *tb2, *new_tb2;
+ -	int l3mdev = inet_sk_bound_l3mdev(sk);
+ -	int port = inet_sk(sk)->inet_num;
+ -	struct net *net = sock_net(sk);
+ -	int bhash;
+ -
+ -	if (!inet_csk(sk)->icsk_bind2_hash) {
+ -		/* Not bind()ed before. */
+ -		if (reset)
+ -			inet_reset_saddr(sk);
+ -		else
+ -			inet_update_saddr(sk, saddr, family);
+ -
+ -		return 0;
+ -	}
+ -
+ -	/* Allocate a bind2 bucket ahead of time to avoid permanently putting
+ -	 * the bhash2 table in an inconsistent state if a new tb2 bucket
+ -	 * allocation fails.
+ -	 */
+ -	new_tb2 = kmem_cache_alloc(hinfo->bind2_bucket_cachep, GFP_ATOMIC);
+ -	if (!new_tb2) {
+ -		if (reset) {
+ -			/* The (INADDR_ANY, port) bucket might have already
+ -			 * been freed, then we cannot fixup icsk_bind2_hash,
+ -			 * so we give up and unlink sk from bhash/bhash2 not
+ -			 * to leave inconsistency in bhash2.
+ -			 */
+ -			inet_put_port(sk);
+ -			inet_reset_saddr(sk);
+ -		}
+ -
+ -		return -ENOMEM;
+ +		lock = inet_ehash_lockp(hashinfo, sk->sk_hash);
+  	}
+ +	spin_lock_bh(lock);
+ +	if (sk_unhashed(sk))
+ +		goto unlock;
+  
+ -	bhash = inet_bhashfn(net, port, hinfo->bhash_size);
+ -	head = &hinfo->bhash[bhash];
+ -	head2 = inet_bhashfn_portaddr(hinfo, sk, net, port);
+ -
+ -	/* If we change saddr locklessly, another thread
+ -	 * iterating over bhash might see corrupted address.
+ -	 */
+ -	spin_lock_bh(&head->lock);
+ -
+ -	spin_lock(&head2->lock);
+ -	__sk_del_bind_node(sk);
+ -	inet_bind2_bucket_destroy(hinfo->bind2_bucket_cachep, inet_csk(sk)->icsk_bind2_hash);
+ -	spin_unlock(&head2->lock);
+ -
+ -	if (reset)
+ -		inet_reset_saddr(sk);
+ -	else
+ -		inet_update_saddr(sk, saddr, family);
+ -
+ -	head2 = inet_bhashfn_portaddr(hinfo, sk, net, port);
+ -
+ -	spin_lock(&head2->lock);
+ -	tb2 = inet_bind2_bucket_find(head2, net, port, l3mdev, sk);
+ -	if (!tb2) {
+ -		tb2 = new_tb2;
+ -		inet_bind2_bucket_init(tb2, net, head2, inet_csk(sk)->icsk_bind_hash, sk);
+ -		if (sk_is_connect_bind(sk)) {
+ -			tb2->fastreuse = -1;
+ -			tb2->fastreuseport = -1;
+ -		}
+ +	if (rcu_access_pointer(sk->sk_reuseport_cb))
+ +		reuseport_detach_sock(sk);
+ +	if (ilb) {
+ +		inet_unhash2(hashinfo, sk);
+ +		 __sk_del_node_init(sk);
+ +		 ilb->count--;
+ +	} else {
+ +		__sk_nulls_del_node_init_rcu(sk);
+  	}
+ -	inet_csk(sk)->icsk_bind2_hash = tb2;
+ -	sk_add_bind_node(sk, &tb2->owners);
+ -	spin_unlock(&head2->lock);
+ -
+ -	spin_unlock_bh(&head->lock);
+ -
+ -	if (tb2 != new_tb2)
+ -		kmem_cache_free(hinfo->bind2_bucket_cachep, new_tb2);
+ -
+ -	return 0;
+ -}
+ -
+ -int inet_bhash2_update_saddr(struct sock *sk, void *saddr, int family)
+ -{
+ -	return __inet_bhash2_update_saddr(sk, saddr, family, false);
+ -}
+ -
+ -void inet_bhash2_reset_saddr(struct sock *sk)
+ -{
+ -	if (!(sk->sk_userlocks & SOCK_BINDADDR_LOCK))
+ -		__inet_bhash2_update_saddr(sk, NULL, 0, true);
+ +	sock_prot_inuse_add(sock_net(sk), sk->sk_prot, -1);
+ +unlock:
+ +	spin_unlock_bh(lock);
+  }
+ +EXPORT_SYMBOL_GPL(inet_unhash);
+  
+  /* RFC 6056 3.3.4.  Algorithm 4: Double-Hash Port Selection Algorithm
+   * Note that we use 32bit integers (vs RFC 'short integers')
+@@@ -773,33 -1047,32 +789,36 @@@ static u32 *table_perturb
+  
+  int __inet_hash_connect(struct inet_timewait_death_row *death_row,
+  		struct sock *sk, u64 port_offset,
+ -		u32 hash_port0,
+  		int (*check_established)(struct inet_timewait_death_row *,
+ -			struct sock *, __u16, struct inet_timewait_sock **,
+ -			bool rcu_lookup, u32 hash))
+ +			struct sock *, __u16, struct inet_timewait_sock **))
+  {
+  	struct inet_hashinfo *hinfo = death_row->hashinfo;
+ -	struct inet_bind_hashbucket *head, *head2;
+  	struct inet_timewait_sock *tw = NULL;
+ +	struct inet_bind_hashbucket *head;
+  	int port = inet_sk(sk)->inet_num;
+  	struct net *net = sock_net(sk);
+ -	struct inet_bind2_bucket *tb2;
+  	struct inet_bind_bucket *tb;
+ -	int step, scan_step, l3mdev;
+ -	u32 index, max_rand_step;
+ -	bool tb_created = false;
+  	u32 remaining, offset;
+  	int ret, i, low, high;
+ -	bool local_ports;
+ +	int l3mdev;
+ +	u32 index;
+  
++ 	if (unlikely(inet_csk(sk)->unhashed_state == TCP_LISTEN))
++ 		return -EINVAL;
++ 
+  	if (port) {
+ -		local_bh_disable();
+ -		ret = check_established(death_row, sk, port, NULL, false,
+ -					hash_port0 + port);
+ +		head = &hinfo->bhash[inet_bhashfn(net, port,
+ +						  hinfo->bhash_size)];
+ +		tb = inet_csk(sk)->icsk_bind_hash;
+ +		spin_lock_bh(&head->lock);
+ +		if (sk_head(&tb->owners) == sk && !sk->sk_bind_node.next) {
+ +			inet_ehash_nolisten(sk, NULL, NULL);
+ +			spin_unlock_bh(&head->lock);
+ +			return 0;
+ +		}
+ +		spin_unlock(&head->lock);
+ +		/* No definite answer... Walk to established hash table */
+ +		ret = check_established(death_row, sk, port, NULL);
+  		local_bh_enable();
+  		return ret;
+  	}
+diff --git a/include/net/inet_connection_sock.h b/include/net/inet_connection_sock.h
+index 5c896d8b5da7..81cc9c259ff0 100644
+--- a/include/net/inet_connection_sock.h
++++ b/include/net/inet_connection_sock.h
+@@ -101,6 +101,7 @@ struct inet_connection_sock {
+ 	__u32                     icsk_rto_min;
+ 	__u32                     icsk_delack_max;
+ 	__u32			  icsk_pmtu_cookie;
++	unsigned char		  unhashed_state;
+ 	const struct tcp_congestion_ops *icsk_ca_ops;
+ 	const struct inet_connection_sock_af_ops *icsk_af_ops;
+ 	const struct tcp_ulp_ops  *icsk_ulp_ops;
+* Unmerged path net/ipv4/inet_connection_sock.c
+* Unmerged path net/ipv4/inet_hashtables.c
