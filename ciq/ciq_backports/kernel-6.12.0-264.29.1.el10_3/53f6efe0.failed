@@ -1,0 +1,123 @@
+nvmet-auth: serialize access to DH-HMAC-CHAP state to fix UAF
+
+jira KERNEL-2100
+cve CVE-2026-99441
+Rebuild_History Non-Buildable kernel-6.12.0-264.29.1.el10_3
+commit-author Jérémy Jean <Jeremy.Jean@oss.cyber.gouv.fr>
+commit 53f6efe00cea0c0cf7bd99debe3cdac8567170b5
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.29.1.el10_3/53f6efe0.failed
+
+A REPLY AUTH_SEND command can derive a dhchap_skey key while a
+concurrent AUTH_RECEIVE command observing this REPLY state executes
+the failure path and frees that key. The REPLY command then continues
+and writes into freed memory, causing a use-after-free. KASAN reports
+it as:
+
+  BUG: KASAN: slab-use-after-free in __sha256_final
+  Write of size 4 at addr ffff88800359c540
+  ...
+  nvmet_auth_sq_free (drivers/nvme/target/auth.c:237)
+  nvmet_execute_auth_receive (drivers/nvme/target/fabrics-cmd-auth.c:621)
+
+Add a mutex to each submission queue to serialize authentication
+commands and timeout handling. Unlock the mutex before completing
+requests and ignore outdated timeout callbacks. Limit timeout delays
+to prevent immediate expiry on 32-bit kernels.
+
+Fixes: 7a277c37d352 ("nvmet-auth: Diffie-Hellman key exchange support")
+	Cc: stable@vger.kernel.org
+Assisted-by: LLM
+	Reviewed-by: Christoph Hellwig <hch@lst.de>
+	Signed-off-by: Jérémy Jean <Jeremy.Jean@oss.cyber.gouv.fr>
+	Signed-off-by: Keith Busch <kbusch@kernel.org>
+(cherry picked from commit 53f6efe00cea0c0cf7bd99debe3cdac8567170b5)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/nvme/target/fabrics-cmd-auth.c
+diff --cc drivers/nvme/target/fabrics-cmd-auth.c
+index 73ca469a358c,e94d8bb8a934..000000000000
+--- a/drivers/nvme/target/fabrics-cmd-auth.c
++++ b/drivers/nvme/target/fabrics-cmd-auth.c
+@@@ -6,10 -6,11 +6,11 @@@
+   */
+  #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+  #include <linux/blkdev.h>
++ #include <linux/jiffies.h>
+  #include <linux/random.h>
+  #include <linux/nvme-auth.h>
+ +#include <crypto/hash.h>
+  #include <crypto/kpp.h>
+ -#include <crypto/utils.h>
+  #include "nvmet.h"
+  
+  static void nvmet_auth_expired_work(struct work_struct *work)
+@@@ -282,16 -295,12 +296,18 @@@ void nvmet_execute_auth_send(struct nvm
+  			offsetof(struct nvmf_auth_send_command, tl);
+  		goto done;
+  	}
+- 	if (!nvmet_check_transfer_len(req, tl)) {
++ 	if (unlikely(tl != req->transfer_len)) {
+  		pr_debug("%s: transfer length mismatch (%u)\n", __func__, tl);
++ 		mutex_unlock(&req->sq->auth_lock);
++ 		nvmet_check_transfer_len(req, tl);
+  		return;
+  	}
+ +	if (tl < sizeof(struct nvmf_auth_dhchap_failure_data)) {
+ +		status = NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+ +		req->error_loc =
+ +			offsetof(struct nvmf_auth_send_command, tl);
+ +		goto done;
+ +	}
+  
+  	d = kmalloc(tl, GFP_KERNEL);
+  	if (!d) {
+@@@ -413,10 -422,12 +429,17 @@@ done
+  			 status, req->error_loc);
+  	if (req->sq->dhchap_step != NVME_AUTH_DHCHAP_MESSAGE_SUCCESS2 &&
+  	    req->sq->dhchap_step != NVME_AUTH_DHCHAP_MESSAGE_FAILURE2) {
+- 		unsigned long auth_expire_secs = ctrl->kato ? ctrl->kato : 120;
++ 		unsigned long auth_expire = min_t(u64, MAX_JIFFY_OFFSET,
++ 			(u64)(ctrl->kato ? ctrl->kato : 120) * HZ);
+  
+++<<<<<<< HEAD
+ +		mod_delayed_work(system_wq, &req->sq->auth_expired_work,
+ +				 auth_expire_secs * HZ);
+++=======
++ 		req->sq->auth_expiry_active = true;
++ 		mod_delayed_work(system_percpu_wq, &req->sq->auth_expired_work,
++ 				 auth_expire);
+++>>>>>>> 53f6efe00cea (nvmet-auth: serialize access to DH-HMAC-CHAP state to fix UAF)
+  		goto complete;
+  	}
+  	/* Final states, clear up variables */
+diff --git a/drivers/nvme/target/auth.c b/drivers/nvme/target/auth.c
+index a85fda614083..459bd438b0a6 100644
+--- a/drivers/nvme/target/auth.c
++++ b/drivers/nvme/target/auth.c
+@@ -226,6 +226,7 @@ u8 nvmet_setup_auth(struct nvmet_ctrl *ctrl, struct nvmet_sq *sq)
+ 
+ void nvmet_auth_sq_free(struct nvmet_sq *sq)
+ {
++	sq->auth_expiry_active = false;
+ 	cancel_delayed_work(&sq->auth_expired_work);
+ #ifdef CONFIG_NVME_TARGET_TCP_TLS
+ 	sq->tls_key = NULL;
+* Unmerged path drivers/nvme/target/fabrics-cmd-auth.c
+diff --git a/drivers/nvme/target/nvmet.h b/drivers/nvme/target/nvmet.h
+index 4c7ca77796d0..d17bc46e201c 100644
+--- a/drivers/nvme/target/nvmet.h
++++ b/drivers/nvme/target/nvmet.h
+@@ -157,8 +157,10 @@ struct nvmet_sq {
+ 	u32			sqhd;
+ 	bool			sqhd_disabled;
+ #ifdef CONFIG_NVME_TARGET_AUTH
++	struct mutex		auth_lock;
+ 	bool			authenticated;
+ 	struct delayed_work	auth_expired_work;
++	bool			auth_expiry_active;
+ 	u16			dhchap_tid;
+ 	u8			sc_c;
+ 	u8			dhchap_status;
