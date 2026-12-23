@@ -1,0 +1,119 @@
+dlm: validate node weights before building member array
+
+jira KERNEL-2095
+cve CVE-2026-139519
+Rebuild_History Non-Buildable kernel-5.14.0-741.38.1.el9_9
+commit-author Qing Ming <a0yami@mailbox.org>
+commit 7f662eb1807ed732ac7d5e119753c8185f241bb8
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.38.1.el9_9/7f662eb1.failed
+
+DLM node weights are parsed as signed integers and copied into the member
+list. make_member_array() uses their sum as the allocation count, but only
+positive weights contribute entries to the array. A negative weight can
+therefore reduce the allocation without reducing the number of writes.
+
+The issue was found through static analysis of the configfs input and
+member array construction. With two recovery members weighted -31 and 32,
+the sum is 1, so recovery allocates one int and then writes the positive
+member's node ID 32 times. A reproducer using dlm_controld and dlm_tool
+triggered the same report on a KASAN kernel:
+
+  BUG: KASAN: slab-out-of-bounds in dlm_recover_members [dlm]
+  Write of size 4 by task dlm_recoverd
+
+  Call Trace:
+   dlm_recover_members
+   dlm_recoverd
+   kthread
+   ret_from_fork
+
+Reject negative weights at the configfs input boundary. Also detect
+overflow when adding non-negative weights to the signed allocation count,
+and propagate array construction errors to the recovery path.
+
+Fixes: e7fd41792fc0 ("[DLM] The core of the DLM for GFS2/CLVM")
+	Signed-off-by: Qing Ming <a0yami@mailbox.org>
+Assisted-by: Codex:gpt-5
+	Acked-by: Alexander Aring <aahringo@redhat.com>
+	Signed-off-by: Alexander Aring <aahringo@redhat.com>
+	Signed-off-by: David Teigland <teigland@redhat.com>
+(cherry picked from commit 7f662eb1807ed732ac7d5e119753c8185f241bb8)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/dlm/member.c
+diff --cc fs/dlm/member.c
+index e1782078ac3d,3a1c558ce9f6..000000000000
+--- a/fs/dlm/member.c
++++ b/fs/dlm/member.c
+@@@ -411,10 -422,9 +411,14 @@@ static int make_member_array(struct dlm
+  		all_zero = 1;
+  	}
+  
+++<<<<<<< HEAD
+ +	ls->ls_total_weight = total;
+ +	array = kmalloc_array(total, sizeof(*array), GFP_NOFS);
+++=======
++ 	array = kmalloc_objs(*array, total, GFP_NOFS);
+++>>>>>>> 7f662eb1807e (dlm: validate node weights before building member array)
+  	if (!array)
+- 		return;
++ 		return -ENOMEM;
+  
+  	list_for_each_entry(memb, &ls->ls_nodes, list) {
+  		if (!all_zero && !memb->weight)
+@@@ -600,23 -619,13 +607,26 @@@ int dlm_recover_members(struct dlm_ls *
+  	}
+  	ls->ls_low_nodeid = low;
+  
+- 	make_member_array(ls);
++ 	error = make_member_array(ls);
++ 	if (error)
++ 		return error;
++ 
+  	*neg_out = neg;
+  
+ -	error = ping_members(ls, rv->seq);
+ +	error = ping_members(ls);
+ +	/* error -EINTR means that a new recovery action is triggered.
+ +	 * We ignore this recovery action and let run the new one which might
+ +	 * have new member configuration.
+ +	 */
+ +	if (error == -EINTR)
+ +		error = 0;
+ +
+ +	/* new_lockspace() may be waiting to know if the config
+ +	 * is good or bad
+ +	 */
+ +	ls->ls_members_result = error;
+ +	complete(&ls->ls_members_done);
+ +
+  	log_rinfo(ls, "dlm_recover_members %d nodes", ls->ls_num_nodes);
+  	return error;
+  }
+diff --git a/fs/dlm/config.c b/fs/dlm/config.c
+index b5d8da65e9e3..45d47952111c 100644
+--- a/fs/dlm/config.c
++++ b/fs/dlm/config.c
+@@ -839,10 +839,17 @@ static ssize_t node_weight_show(struct config_item *item, char *buf)
+ static ssize_t node_weight_store(struct config_item *item, const char *buf,
+ 				 size_t len)
+ {
+-	int rc = kstrtoint(buf, 0, &config_item_to_node(item)->weight);
++	struct dlm_node *node = config_item_to_node(item);
++	int weight;
++	int rc;
+ 
++	rc = kstrtoint(buf, 0, &weight);
+ 	if (rc)
+ 		return rc;
++	if (weight < 0)
++		return -EINVAL;
++
++	node->weight = weight;
+ 	return len;
+ }
+ 
+* Unmerged path fs/dlm/member.c
