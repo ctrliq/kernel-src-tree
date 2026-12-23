@@ -498,16 +498,25 @@ static void io_prep_async_link(struct io_kiocb *req)
 	}
 }
 
+static void io_req_queue_iowq_tw(struct io_kiocb *req, io_tw_token_t tw);
+
 static void io_queue_iowq(struct io_kiocb *req)
 {
 	struct io_uring_task *tctx = req->tctx;
 
 	BUG_ON(!tctx);
 
-	if ((current->flags & PF_KTHREAD) || !tctx->io_wq) {
-		io_req_task_queue_fail(req, -ECANCELED);
+	if (current->flags & PF_KTHREAD)
+		goto cancel;
+
+	/* Only the submitter can safely access its io-wq during task exit. */
+	if (unlikely(current != tctx->task)) {
+		req->io_task_work.func = io_req_queue_iowq_tw;
+		io_req_task_work_add(req);
 		return;
 	}
+	if (!tctx->io_wq)
+		goto cancel;
 
 	/* init ->work of the whole link before punting */
 	io_prep_async_link(req);
@@ -524,11 +533,18 @@ static void io_queue_iowq(struct io_kiocb *req)
 
 	trace_io_uring_queue_async_work(req, io_wq_is_hashed(&req->work));
 	io_wq_enqueue(tctx->io_wq, &req->work);
+	return;
+cancel:
+	io_req_task_queue_fail(req, -ECANCELED);
 }
 
 static void io_req_queue_iowq_tw(struct io_kiocb *req, io_tw_token_t tw)
 {
-	io_queue_iowq(req);
+	io_tw_lock(req->ctx, tw);
+	if (unlikely(io_should_terminate_tw(req->ctx)))
+		io_req_defer_failed(req, -ECANCELED);
+	else
+		io_queue_iowq(req);
 }
 
 void io_req_queue_iowq(struct io_kiocb *req)

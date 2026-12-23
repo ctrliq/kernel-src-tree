@@ -686,11 +686,11 @@ struct iscsit_session {
 	struct completion	session_wait_comp;
 	struct completion	session_waiting_on_uc_comp;
 	struct timer_list	time2retain_timer;
-	struct work_struct	time2retain_work;
-	atomic_t		time2retain_fired;
 	struct iscsi_sess_ops	*sess_ops;
 	struct se_session	*se_sess;
 	struct iscsi_portal_group *tpg;
+	RH_KABI_EXTEND(struct work_struct	time2retain_work)
+	RH_KABI_EXTEND(atomic_t		time2retain_fired)
 } ____cacheline_aligned;
 
 struct iscsi_login {
