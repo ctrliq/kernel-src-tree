@@ -1,0 +1,110 @@
+pidfd: hold exec_update_lock around namespace ioctl
+
+jira KERNEL-2100
+cve CVE-2026-143175
+Rebuild_History Non-Buildable kernel-6.12.0-264.29.1.el10_3
+commit-author Chen Linxuan <me@black-desk.cn>
+commit 9688a46802939da28f00cb40e8129615d5d4af39
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.29.1.el10_3/9688a468.failed
+
+The PIDFD_GET_*_NAMESPACE ioctls in pidfd_ioctl() perform a filesystem
+credentials ptrace access check before handing out a namespace file
+descriptor.  The accompanying comment states that the code "mirrors nsfs
+behavior", but, unlike the corresponding procfs paths, it does so without
+holding the target task's exec_update_lock.
+
+proc_ns_get_link() and proc_ns_readlink() both take exec_update_lock for
+reading around the ptrace check and the namespace lookup, so that the
+credentials used for the access decision match those of the task when its
+namespace is read.  Without it, a caller can pass the check against the
+target's old credentials and then read the namespace after the target has
+execve()'d a setuid binary and committed new credentials -- accessing
+namespace information it should have been denied.
+
+Hold exec_update_lock for reading around the ptrace check and the
+namespace lookup so that pidfd truly mirrors nsfs behavior, as the comment
+already claims.  open_namespace() itself runs outside the lock: once a
+namespace reference is obtained it carries its own refcount and is opened
+with the caller's own credentials, so a concurrent execve() on the target
+can no longer affect the outcome.
+
+Fixes: 5b08bd408534 ("pidfs: allow retrieval of namespace file descriptors")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Chen Linxuan <me@black-desk.cn>
+Link: https://patch.msgid.link/20260731-pidfd-exec-update-lock-v1-1-b388f2f3a8b0@black-desk.cn
+	Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit 9688a46802939da28f00cb40e8129615d5d4af39)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/pidfs.c
+diff --cc fs/pidfs.c
+index 7e10fac8e623,7fc3c1f5a578..000000000000
+--- a/fs/pidfs.c
++++ b/fs/pidfs.c
+@@@ -384,7 -531,7 +384,11 @@@ static long pidfd_ioctl(struct file *fi
+  	struct task_struct *task __free(put_task) = NULL;
+  	struct nsproxy *nsp __free(put_nsproxy) = NULL;
+  	struct ns_common *ns_common = NULL;
+++<<<<<<< HEAD
+ +	struct pid_namespace *pid_ns;
+++=======
++ 	int error;
+++>>>>>>> 9688a4680293 (pidfd: hold exec_update_lock around namespace ioctl)
+  
+  	if (!pidfs_ioctl_valid(cmd))
+  		return -ENOIOCTLCMD;
+@@@ -473,27 -641,38 +490,32 @@@
+  		break;
+  	/* Namespaces that don't hang of nsproxy. */
+  	case PIDFD_GET_USER_NAMESPACE:
+ -#ifdef CONFIG_USER_NS
+ -		scoped_guard(rcu) {
+ -			struct user_namespace *user_ns;
+ -
+ -			user_ns = task_cred_xxx(task, user_ns);
+ -			if (ns_ref_get(user_ns))
+ -				ns_common = to_ns_common(user_ns);
+ +		if (IS_ENABLED(CONFIG_USER_NS)) {
+ +			rcu_read_lock();
+ +			ns_common = to_ns_common(get_user_ns(task_cred_xxx(task, user_ns)));
+ +			rcu_read_unlock();
+  		}
+ -#endif
+  		break;
+  	case PIDFD_GET_PID_NAMESPACE:
+ -#ifdef CONFIG_PID_NS
+ -		scoped_guard(rcu) {
+ -			struct pid_namespace *pid_ns;
+ -
+ +		if (IS_ENABLED(CONFIG_PID_NS)) {
+ +			rcu_read_lock();
+  			pid_ns = task_active_pid_ns(task);
+ -			if (ns_ref_get(pid_ns))
+ -				ns_common = to_ns_common(pid_ns);
+ +			if (pid_ns)
+ +				ns_common = to_ns_common(get_pid_ns(pid_ns));
+ +			rcu_read_unlock();
+  		}
+ -#endif
+  		break;
+  	default:
+- 		return -ENOIOCTLCMD;
++ 		error = -ENOIOCTLCMD;
+  	}
+  
+- 	if (!ns_common)
+- 		return -EOPNOTSUPP;
++ 	if (!error && !ns_common)
++ 		error = -EOPNOTSUPP;
++ 
++ out_unlock:
++ 	up_read(&task->signal->exec_update_lock);
++ 	if (error)
++ 		return error;
+  
+  	/* open_namespace() unconditionally consumes the reference */
+  	return open_namespace(ns_common);
+* Unmerged path fs/pidfs.c
