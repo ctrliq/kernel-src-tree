@@ -1,0 +1,134 @@
+KVM: Move kvm_io_bus_get_dev() locking responsibilities to callers
+
+jira KERNEL-2105
+cve CVE-2026-72282
+Rebuild_History Non-Buildable kernel-4.18.0-553.201.1.el8_10
+commit-author Marc Zyngier <maz@kernel.org>
+commit 3a07249981629ace483ebbef81ef6b34c2d2afec
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-4.18.0-553.201.1.el8_10/3a072499.failed
+
+kvm_io_bus_get_dev() returns a device that is only matched by the
+address, and nothing else. This can cause a lifetime issue if
+the matched device is not the expected type, as by the time
+the caller can introspect the object, it might be gone (the srcu
+lock having been dropped).
+
+Given that there is only a single user of this helper, the simplest
+option is to move the locking responsibility to the caller, which
+can keep the srcu lock held for as long as it wants.
+
+Note that this aligns with other kvm_io_bus*() helpers, which
+already require the srcu lock to be held by the callers.
+
+	Reported-by: Will Deacon <will@kernel.org>
+Fixes: 8a39d00670f07 ("KVM: kvm_io_bus: Add kvm_io_bus_get_dev() call")
+Link: https://lore.kernel.org/all/20260626111344.802555-1-maz@kernel.org
+	Cc: stable@vger.kernel.org
+	Reviewed-by: Oliver Upton <oupton@kernel.org>
+Link: https://patch.msgid.link/20260627105105.1005990-1-maz@kernel.org
+	Signed-off-by: Marc Zyngier <maz@kernel.org>
+(cherry picked from commit 3a07249981629ace483ebbef81ef6b34c2d2afec)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	arch/arm64/kvm/vgic/vgic-its.c
+diff --cc arch/arm64/kvm/vgic/vgic-its.c
+index 09d31fcbb830,c90abde39fb8..000000000000
+--- a/arch/arm64/kvm/vgic/vgic-its.c
++++ b/arch/arm64/kvm/vgic/vgic-its.c
+@@@ -556,35 -503,31 +556,43 @@@ static unsigned long vgic_mmio_read_its
+  	return 0;
+  }
+  
+ -static struct vgic_its *__vgic_doorbell_to_its(struct kvm *kvm, gpa_t db)
+ +static struct vgic_irq *__vgic_its_check_cache(struct vgic_dist *dist,
+ +					       phys_addr_t db,
+ +					       u32 devid, u32 eventid)
+  {
+ -	struct kvm_io_device *kvm_io_dev;
+ -	struct vgic_io_device *iodev;
+ +	struct vgic_translation_cache_entry *cte;
+  
+++<<<<<<< HEAD
+ +	list_for_each_entry(cte, &dist->lpi_translation_cache, entry) {
+ +		/*
+ +		 * If we hit a NULL entry, there is nothing after this
+ +		 * point.
+ +		 */
+ +		if (!cte->irq)
+ +			break;
+++=======
++ 	guard(srcu)(&kvm->srcu);
++ 
++ 	kvm_io_dev = kvm_io_bus_get_dev(kvm, KVM_MMIO_BUS, db);
++ 	if (!kvm_io_dev)
++ 		return ERR_PTR(-EINVAL);
+++>>>>>>> 3a0724998162 (KVM: Move kvm_io_bus_get_dev() locking responsibilities to callers)
+  
+ -	if (kvm_io_dev->ops != &kvm_io_gic_ops)
+ -		return ERR_PTR(-EINVAL);
+ -
+ -	iodev = container_of(kvm_io_dev, struct vgic_io_device, dev);
+ -	if (iodev->iodev_type != IODEV_ITS)
+ -		return ERR_PTR(-EINVAL);
+ +		if (cte->db != db || cte->devid != devid ||
+ +		    cte->eventid != eventid)
+ +			continue;
+  
+ -	return iodev->its;
+ -}
+ +		/*
+ +		 * Move this entry to the head, as it is the most
+ +		 * recently used.
+ +		 */
+ +		if (!list_is_first(&cte->entry, &dist->lpi_translation_cache))
+ +			list_move(&cte->entry, &dist->lpi_translation_cache);
+  
+ -static unsigned long vgic_its_cache_key(u32 devid, u32 eventid)
+ -{
+ -	return (((unsigned long)devid) << VITS_TYPER_IDBITS) | eventid;
+ +		return cte->irq;
+ +	}
+  
+ +	return NULL;
+  }
+  
+  static struct vgic_irq *vgic_its_check_cache(struct kvm *kvm, phys_addr_t db,
+* Unmerged path arch/arm64/kvm/vgic/vgic-its.c
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index d035f02be91e..b4a3db4df84c 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -5289,25 +5289,19 @@ struct kvm_io_device *kvm_io_bus_get_dev(struct kvm *kvm, enum kvm_bus bus_idx,
+ 					 gpa_t addr)
+ {
+ 	struct kvm_io_bus *bus;
+-	int dev_idx, srcu_idx;
+-	struct kvm_io_device *iodev = NULL;
++	int dev_idx;
+ 
+-	srcu_idx = srcu_read_lock(&kvm->srcu);
++	lockdep_assert_held(&kvm->srcu);
+ 
+ 	bus = srcu_dereference(kvm->buses[bus_idx], &kvm->srcu);
+ 	if (!bus)
+-		goto out_unlock;
++		return NULL;
+ 
+ 	dev_idx = kvm_io_bus_get_first_dev(bus, addr, 1);
+ 	if (dev_idx < 0)
+-		goto out_unlock;
+-
+-	iodev = bus->range[dev_idx].dev;
+-
+-out_unlock:
+-	srcu_read_unlock(&kvm->srcu, srcu_idx);
++		return NULL;
+ 
+-	return iodev;
++	return bus->range[dev_idx].dev;
+ }
+ EXPORT_SYMBOL_GPL(kvm_io_bus_get_dev);
+ 
