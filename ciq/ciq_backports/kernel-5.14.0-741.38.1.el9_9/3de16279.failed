@@ -1,0 +1,150 @@
+io_uring: defer foreign io-wq enqueues to task_work
+
+jira KERNEL-2095
+cve CVE-2026-99798
+Rebuild_History Non-Buildable kernel-5.14.0-741.38.1.el9_9
+commit-author Kyle Zeng <kylebot@openai.com>
+commit 3de16279b43dc285ed2222aba06cebdc82fdb28b
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.38.1.el9_9/3de16279.failed
+
+An IOPOLL ring without DEFER_TASKRUN can be reaped by a task other than
+the one that submitted the I/O. If a polled request is marked
+REQ_F_REISSUE, io_free_batch_list() calls io_queue_iowq() with the
+original tctx. Ordinary task exit can tear down tctx->io_wq after
+draining only the tracked requests. The live request pins the task, but
+not its io-wq, so the foreign task can race io_wq_put_and_exit() and
+enqueue through a freed or NULL queue.
+
+Forward foreign userspace enqueues to the owning task before accessing
+tctx->io_wq. Use a dedicated task_work callback so reissues still go
+straight to io-wq, and fail them if task_work is running in cancellation
+mode. Preserve the existing PF_KTHREAD cancellation path. This also
+covers the other callers of io_queue_iowq() without changing the
+worker-owned enqueue path.
+
+	Signed-off-by: Kyle Zeng <kylebot@openai.com>
+	Signed-off-by: Jens Axboe <axboe@kernel.dk>
+(cherry picked from commit 3de16279b43dc285ed2222aba06cebdc82fdb28b)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	io_uring/io_uring.c
+diff --cc io_uring/io_uring.c
+index 2abf1045e9f4,03724419c4e1..000000000000
+--- a/io_uring/io_uring.c
++++ b/io_uring/io_uring.c
+@@@ -501,17 -407,64 +501,55 @@@ static void io_prep_async_link(struct i
+  	}
+  }
+  
+++<<<<<<< HEAD
+ +static void io_queue_iowq(struct io_kiocb *req)
+++=======
++ /* Called for every request that is issued: keep it inline */
++ static __always_inline bool io_assign_file(struct io_kiocb *req,
++ 					   const struct io_issue_def *def,
++ 					   unsigned int issue_flags)
++ {
++ 	if (req->file || !def->needs_file)
++ 		return true;
++ 
++ 	if (req->flags & REQ_F_FIXED_FILE)
++ 		req->file = io_file_get_fixed(req, req->cqe.fd, issue_flags);
++ 	else
++ 		req->file = io_file_get_normal(req, req->cqe.fd);
++ 
++ 	return !!req->file;
++ }
++ 
++ static void io_req_queue_iowq_tw(struct io_tw_req tw_req, io_tw_token_t tw)
++ {
++ 	struct io_kiocb *req = tw_req.req;
++ 
++ 	io_tw_lock(req->ctx, tw);
++ 	if (unlikely(tw.cancel))
++ 		io_req_defer_failed(req, -ECANCELED);
++ 	else
++ 		io_queue_iowq(req);
++ }
++ 
++ void io_queue_iowq(struct io_kiocb *req)
+++>>>>>>> 3de16279b43d (io_uring: defer foreign io-wq enqueues to task_work)
+  {
+  	struct io_uring_task *tctx = req->tctx;
+  
+  	BUG_ON(!tctx);
+ -	lockdep_assert_held(&req->ctx->uring_lock);
+  
+- 	if ((current->flags & PF_KTHREAD) || !tctx->io_wq) {
+- 		io_req_task_queue_fail(req, -ECANCELED);
++ 	if (current->flags & PF_KTHREAD)
++ 		goto cancel;
++ 
++ 	/* Only the submitter can safely access its io-wq during task exit. */
++ 	if (unlikely(current != tctx->task)) {
++ 		req->io_task_work.func = io_req_queue_iowq_tw;
++ 		io_req_task_work_add(req);
+  		return;
+  	}
++ 	if (!tctx->io_wq)
++ 		goto cancel;
+  
+ -	/*
+ -	 * The file is looked up as late as possible, as it may be the result
+ -	 * of an earlier request of the link. This one is up now, and what kind
+ -	 * of work it is depends on the file. If that fails, leave the error
+ -	 * handling to the worker.
+ -	 *
+ -	 * Not for a splice: whatever it writes to, it may wait for its input
+ -	 * for ever. It has to remain unbound work that isn't hashed.
+ -	 */
+ -	if (req->opcode != IORING_OP_SPLICE)
+ -		io_assign_file(req, &io_issue_defs[req->opcode], 0);
+ -
+  	/* init ->work of the whole link before punting */
+  	io_prep_async_link(req);
+  
+@@@ -527,22 -480,31 +565,25 @@@
+  
+  	trace_io_uring_queue_async_work(req, io_wq_is_hashed(&req->work));
+  	io_wq_enqueue(tctx->io_wq, &req->work);
++ 	return;
++ cancel:
++ 	io_req_task_queue_fail(req, -ECANCELED);
+  }
+  
+ -unsigned io_linked_nr(struct io_kiocb *req)
+ +static void io_req_queue_iowq_tw(struct io_kiocb *req, io_tw_token_t tw)
+  {
+ -	struct io_kiocb *tmp;
+ -	unsigned nr = 0;
+ -
+ -	io_for_each_link(tmp, req)
+ -		nr++;
+ -	return nr;
+ +	io_queue_iowq(req);
+  }
+  
+ -static __cold noinline bool io_queue_deferred(struct io_ring_ctx *ctx)
+ +void io_req_queue_iowq(struct io_kiocb *req)
+  {
+ -	bool drain_seen = false, first = true, drain_queued = false;
+ -
+ -	lockdep_assert_held(&ctx->uring_lock);
+ -	__io_req_caches_free(ctx);
+ -	/* nothing outside of ->defer_list is alive */
+ -	if (ctx->nr_req_allocated == ctx->nr_drained)
+ -		ctx->drain_req = NULL;
+ +	req->io_task_work.func = io_req_queue_iowq_tw;
+ +	io_req_task_work_add(req);
+ +}
+  
+ +static __cold noinline void io_queue_deferred(struct io_ring_ctx *ctx)
+ +{
+ +	spin_lock(&ctx->completion_lock);
+  	while (!list_empty(&ctx->defer_list)) {
+  		struct io_defer_entry *de = list_first_entry(&ctx->defer_list,
+  						struct io_defer_entry, list);
+* Unmerged path io_uring/io_uring.c
