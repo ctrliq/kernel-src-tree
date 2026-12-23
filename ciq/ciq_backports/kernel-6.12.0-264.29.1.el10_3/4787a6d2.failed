@@ -1,0 +1,63 @@
+nexthop: avoid unlocked f6i_list walk in nh_rt_cache_flush
+
+jira KERNEL-2100
+cve CVE-2026-74561
+Rebuild_History Non-Buildable kernel-6.12.0-264.29.1.el10_3
+commit-author Xiang Mei (Microsoft) <xmei5@asu.edu>
+commit 4787a6d2629b4e8c0b6bacab1f75c1660eca44d9
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.29.1.el10_3/4787a6d2.failed
+
+nh_rt_cache_flush() walks nh->f6i_list during an RTNL-serialized nexthop
+replace without holding nh->lock, racing the unlocked IPv6 route
+add/delete that mutate the list under nh->lock and free fib6_info
+entries (nh_rt_cache_flush() is inlined into rtm_new_nexthop()):
+
+  BUG: KASAN: slab-use-after-free in nh_rt_cache_flush (net/ipv4/nexthop.c:2243)
+  Read of size 8 at addr ffff888012953e18 by task exploit/146
+   nh_rt_cache_flush (net/ipv4/nexthop.c:2243)
+   replace_nexthop (net/ipv4/nexthop.c:2610)
+   rtm_new_nexthop (net/ipv4/nexthop.c:3323)
+   rtnetlink_rcv_msg (net/core/rtnetlink.c:7076)
+
+Unlike the other f6i_list walks, this one bumps each route's sernum via
+fib6_update_sernum_upto_root(), which needs tb6_lock; taking nh->lock
+around it would invert the established tb6_lock -> nh->lock order and
+deadlock. As the only purpose is to invalidate cached dsts, bump the
+IPv6 sernum for the whole netns with rt_genid_bump_ipv6() instead,
+mirroring the rt_cache_flush() already done for IPv4 just above.
+
+Fixes: 081efd18326e ("ipv6: Protect nh->f6i_list with spinlock and flag.")
+	Reported-by: AutonomousCodeSecurity@microsoft.com
+	Signed-off-by: Xiang Mei (Microsoft) <xmei5@asu.edu>
+	Reviewed-by: Ido Schimmel <idosch@nvidia.com>
+Link: https://patch.msgid.link/20260722002951.2614721-2-xmei5@asu.edu
+	Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 4787a6d2629b4e8c0b6bacab1f75c1660eca44d9)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	net/ipv4/nexthop.c
+diff --cc net/ipv4/nexthop.c
+index efcd02e10483,0f1e21a5c812..000000000000
+--- a/net/ipv4/nexthop.c
++++ b/net/ipv4/nexthop.c
+@@@ -2221,8 -2247,11 +2221,16 @@@ static void nh_rt_cache_flush(struct ne
+  	if (!list_empty(&nh->fi_list))
+  		rt_cache_flush(net);
+  
+++<<<<<<< HEAD
+ +	list_for_each_entry(f6i, &nh->f6i_list, nh_list)
+ +		ipv6_stub->fib6_update_sernum(net, f6i);
+++=======
++ 	spin_lock_bh(&nh->lock);
++ 	have_f6i = !list_empty(&nh->f6i_list);
++ 	spin_unlock_bh(&nh->lock);
++ 	if (have_f6i)
++ 		rt_genid_bump_ipv6(net);
+++>>>>>>> 4787a6d2629b (nexthop: avoid unlocked f6i_list walk in nh_rt_cache_flush)
+  
+  	/* if an IPv6 group was replaced, we have to release all old
+  	 * dsts to make sure all refcounts are released
+* Unmerged path net/ipv4/nexthop.c
