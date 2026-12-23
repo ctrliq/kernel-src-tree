@@ -1,0 +1,296 @@
+virtio_net: check RX buffer length before DMA sync
+
+jira KERNEL-2095
+cve CVE-2026-143400
+Rebuild_History Non-Buildable kernel-5.14.0-741.38.1.el9_9
+commit-author Vladimir Petrzhikovskii <vladimir@dfb.sh>
+commit 29dfa436bc488056a84ee423ba82336db453e2a6
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-5.14.0-741.38.1.el9_9/29dfa436.failed
+
+An RX queue that uses the DMA API (rq->use_page_pool_dma, for example
+with VIRTIO_F_ACCESS_PLATFORM) syncs each received buffer with
+page_pool_dma_sync_for_cpu() using the length the device wrote to the
+used ring, and checks that length against the posted buffer only after
+the sync.
+
+With SWIOTLB bouncing (swiotlb=force, or a confidential-computing
+guest), the sync copies from the shared bounce buffer into the guest's
+private page, so an oversized length also copies the bytes the device
+wrote past the posted buffer over the neighbouring page pool fragments.
+The later check drops the packet, but the copy has already happened. A
+malicious device, such as a host the confidential guest does not
+trust, can overwrite guest kernel memory next to an RX buffer with
+bytes it chooses, which is enough to take an unprivileged guest
+process to root.
+
+Check the length before the sync in the per-fragment loops.
+receive_buf() has to sync the header before the length check, because
+the mergeable error path reads num_buffers from it, so limit that sync
+to the posted length. A device that reports correct lengths sees no
+change.
+
+The driver has synced with the device's length since
+commit 295525e29a5b ("virtio_net: merge dma operations when filling
+mergeable buffers"), at first in virtnet_rq_unmap(). Commit 24fbd3967f3f
+("virtio_net: add page_pool support for buffer allocation") moved the
+sync to the page_pool call sites that this patch changes, so the patch
+applies to v7.1 and later. Older kernels need a separate backport that
+limits the sync in virtnet_rq_unmap().
+
+Found by an LLM code review agent auditing users of the DMA API; the
+fix and this changelog were also written with an LLM coding assistant
+and reviewed by us. Reproduced in QEMU with swiotlb=force and
+iommu_platform=on, a test-only device change that reports a used length
+64 bytes past the posted buffer and writes a marker there, and a guest
+kprobe module that reads the buffer after the sync: without this patch
+the marker reaches the guest page for small and mergeable buffers; with
+it the packets are dropped and counted in rx_length_errors. The
+virtio_net selftest basic_features.sh passes with and without mergeable
+buffers.
+
+Fixes: 295525e29a5b ("virtio_net: merge dma operations when filling mergeable buffers")
+	Cc: stable@vger.kernel.org
+Co-developed-by: Nikolai Kalinin <nikolai@kalinidze.me>
+	Signed-off-by: Nikolai Kalinin <nikolai@kalinidze.me>
+	Signed-off-by: Vladimir Petrzhikovskii <vladimir@dfb.sh>
+Link: https://patch.msgid.link/20261110-b4-virtionet-rxlen-v2-1-6ec5aa0edf9f@dfb.sh
+	Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+(cherry picked from commit 29dfa436bc488056a84ee423ba82336db453e2a6)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	drivers/net/virtio_net.c
+diff --cc drivers/net/virtio_net.c
+index 06d4c09a10fc,28b84de86153..000000000000
+--- a/drivers/net/virtio_net.c
++++ b/drivers/net/virtio_net.c
+@@@ -1445,20 -2178,18 +1462,35 @@@ static int virtnet_build_xdp_buff_mrg(s
+  		page = virt_to_head_page(buf);
+  		offset = buf - page_address(page);
+  
+++<<<<<<< HEAD
+ +		truesize = mergeable_ctx_to_truesize(ctx);
+ +		headroom = mergeable_ctx_to_headroom(ctx);
+ +		tailroom = headroom ? sizeof(struct skb_shared_info) : 0;
+ +		room = SKB_DATA_ALIGN(headroom + tailroom);
+ +
+ +		xdp_frags_truesz += truesize;
+ +		if (unlikely(len > truesize - room)) {
+ +			put_page(page);
+ +			pr_debug("%s: rx error: len %u exceeds truesize %lu\n",
+ +				 dev->name, len, (unsigned long)(truesize - room));
+ +			DEV_STATS_INC(dev, rx_length_errors);
+ +			goto err;
+ +		}
+ +
+++=======
++ 		if (check_mergeable_len(dev, ctx, len)) {
++ 			page_pool_put_page(rq->page_pool, page, -1, true);
++ 			goto err;
++ 		}
++ 
++ 		if (rq->use_page_pool_dma)
++ 			page_pool_dma_sync_for_cpu(rq->page_pool, page,
++ 						   offset, len);
++ 
++ 		truesize = mergeable_ctx_to_truesize(ctx);
++ 		xdp_frags_truesz += truesize;
++ 
+++>>>>>>> 29dfa436bc48 (virtio_net: check RX buffer length before DMA sync)
+  		frag = &shinfo->frags[shinfo->nr_frags++];
+  		skb_frag_fill_page_desc(frag, page, offset, len);
+  		if (page_is_pfmemalloc(page))
+@@@ -1670,47 -2456,24 +1702,65 @@@ static struct sk_buff *receive_mergeabl
+  			goto err_buf;
+  		}
+  
+ -		u64_stats_add(&stats->bytes, len);
+ +		stats->bytes += len;
+  		page = virt_to_head_page(buf);
+  
+++<<<<<<< HEAD
+ +		truesize = mergeable_ctx_to_truesize(ctx);
+ +		headroom = mergeable_ctx_to_headroom(ctx);
+ +		tailroom = headroom ? sizeof(struct skb_shared_info) : 0;
+ +		room = SKB_DATA_ALIGN(headroom + tailroom);
+ +		if (unlikely(len > truesize - room)) {
+ +			pr_debug("%s: rx error: len %u exceeds truesize %lu\n",
+ +				 dev->name, len, (unsigned long)(truesize - room));
+ +			DEV_STATS_INC(dev, rx_length_errors);
+ +			goto err_skb;
+ +		}
+ +
+ +		num_skb_frags = skb_shinfo(curr_skb)->nr_frags;
+ +		if (unlikely(num_skb_frags == MAX_SKB_FRAGS)) {
+ +			struct sk_buff *nskb = alloc_skb(0, GFP_ATOMIC);
+ +
+ +			if (unlikely(!nskb))
+ +				goto err_skb;
+ +			if (curr_skb == head_skb)
+ +				skb_shinfo(curr_skb)->frag_list = nskb;
+ +			else
+ +				curr_skb->next = nskb;
+ +			curr_skb = nskb;
+ +			head_skb->truesize += nskb->truesize;
+ +			num_skb_frags = 0;
+ +		}
+ +		if (curr_skb != head_skb) {
+ +			head_skb->data_len += len;
+ +			head_skb->len += len;
+ +			head_skb->truesize += truesize;
+ +		}
+ +		offset = buf - page_address(page);
+ +		if (skb_can_coalesce(curr_skb, num_skb_frags, page, offset)) {
+ +			put_page(page);
+ +			skb_coalesce_rx_frag(curr_skb, num_skb_frags - 1,
+ +					     len, truesize);
+ +		} else {
+ +			skb_add_rx_frag(curr_skb, num_skb_frags, page,
+ +					offset, len, truesize);
+++=======
++ 		if (check_mergeable_len(dev, ctx, len))
++ 			goto err_skb;
++ 
++ 		if (rq->use_page_pool_dma) {
++ 			offset = buf - page_address(page);
++ 			page_pool_dma_sync_for_cpu(rq->page_pool, page,
++ 						   offset, len);
++ 		}
++ 
++ 		truesize = mergeable_ctx_to_truesize(ctx);
++ 		curr_skb  = virtnet_skb_append_frag(rq, head_skb, curr_skb, page,
++ 						    buf, len, truesize);
++ 		if (!curr_skb) {
++ 			u64_stats_inc(&stats->alloc_fail);
++ 			goto err_skb;
+++>>>>>>> 29dfa436bc48 (virtio_net: check RX buffer length before DMA sync)
+  		}
+  	}
+  
+@@@ -1813,10 -2569,93 +1863,100 @@@ frame_err
+  	dev_kfree_skb(skb);
+  }
+  
+++<<<<<<< HEAD
+ +/* Unlike mergeable buffers, all buffers are allocated to the
+ + * same size, except for the headroom. For this reason we do
+ + * not need to use  mergeable_len_to_ctx here - it is enough
+ + * to store the headroom as the context ignoring the truesize.
+++=======
++ static void receive_buf(struct virtnet_info *vi, struct receive_queue *rq,
++ 			void *buf, unsigned int len, void **ctx,
++ 			unsigned int *xdp_xmit,
++ 			struct virtnet_rq_stats *stats)
++ {
++ 	struct net_device *dev = vi->dev;
++ 	struct sk_buff *skb;
++ 	u8 flags;
++ 
++ 	if (unlikely(len < vi->hdr_len + ETH_HLEN)) {
++ 		pr_debug("%s: short packet %i\n", dev->name, len);
++ 		DEV_STATS_INC(dev, rx_length_errors);
++ 		virtnet_rq_free_buf(vi, rq, buf);
++ 		return;
++ 	}
++ 
++ 	/* Sync the memory before touching anything through buf,
++ 	 * unless virtio core did it already.
++ 	 *
++ 	 * len comes from the device and is checked against the buffer
++ 	 * only later, so never sync past the buffer posted to the device.
++ 	 * The sync still covers the header, which receive_buf() and the
++ 	 * mergeable drop path read. Big buffers never come from the page
++ 	 * pool, so a buffer here is either mergeable or small.
++ 	 */
++ 	if (rq->use_page_pool_dma) {
++ 		struct page *page = virt_to_head_page(buf);
++ 		int offset = buf - page_address(page);
++ 		unsigned int buflen = vi->mergeable_rx_bufs ?
++ 				      mergeable_ctx_to_buflen(ctx) :
++ 				      small_buflen(vi);
++ 
++ 		page_pool_dma_sync_for_cpu(rq->page_pool, page, offset,
++ 					   min(len, buflen));
++ 	}
++ 
++ 	/* About the flags below:
++ 	 * 1. Save the flags early, as the XDP program might overwrite them.
++ 	 * These flags ensure packets marked as VIRTIO_NET_HDR_F_DATA_VALID
++ 	 * stay valid after XDP processing.
++ 	 * 2. XDP doesn't work with partially checksummed packets (refer to
++ 	 * virtnet_xdp_set()), so packets marked as
++ 	 * VIRTIO_NET_HDR_F_NEEDS_CSUM get dropped during XDP processing.
++ 	 */
++ 
++ 	if (vi->mergeable_rx_bufs) {
++ 		flags = ((struct virtio_net_common_hdr *)buf)->hdr.flags;
++ 		skb = receive_mergeable(dev, vi, rq, buf, ctx, len, xdp_xmit,
++ 					stats);
++ 	} else if (vi->big_packets) {
++ 		void *p = page_address((struct page *)buf);
++ 
++ 		flags = ((struct virtio_net_common_hdr *)p)->hdr.flags;
++ 		skb = receive_big(dev, vi, rq, buf, len, stats);
++ 	} else {
++ 		flags = ((struct virtio_net_common_hdr *)buf)->hdr.flags;
++ 		skb = receive_small(dev, vi, rq, buf, ctx, len, xdp_xmit, stats);
++ 	}
++ 
++ 	if (unlikely(!skb))
++ 		return;
++ 
++ 	virtnet_receive_done(vi, rq, skb, flags);
++ }
++ 
++ static int virtnet_rq_submit(struct receive_queue *rq, char *buf,
++ 			     int len, void *ctx, gfp_t gfp)
++ {
++ 	if (rq->use_page_pool_dma) {
++ 		struct page *page = virt_to_head_page(buf);
++ 		dma_addr_t addr = page_pool_get_dma_addr(page) +
++ 				  (buf - (char *)page_address(page));
++ 
++ 		sg_init_table(rq->sg, 1);
++ 		sg_fill_dma(rq->sg, addr, len);
++ 		return virtqueue_add_inbuf_premapped(rq->vq, rq->sg, 1,
++ 						     buf, ctx, gfp);
++ 	}
++ 
++ 	sg_init_one(rq->sg, buf, len);
++ 	return virtqueue_add_inbuf_ctx(rq->vq, rq->sg, 1, buf, ctx, gfp);
++ }
++ 
++ /* With page_pool, the actual allocation may exceed the requested size
++  * when the remaining page fragment can't fit another buffer. Encode
++  * the actual allocation size in ctx so build_skb() gets the correct
++  * buflen for truesize accounting.
+++>>>>>>> 29dfa436bc48 (virtio_net: check RX buffer length before DMA sync)
+   */
+  static int add_recvbuf_small(struct virtnet_info *vi, struct receive_queue *rq,
+  			     gfp_t gfp)
+@@@ -1839,15 -2677,11 +1979,20 @@@
+  
+  	buf += VIRTNET_RX_PAD + xdp_headroom;
+  
+++<<<<<<< HEAD
+ +	virtnet_rq_init_one_sg(rq, buf, vi->hdr_len + GOOD_PACKET_LEN);
+ +
+ +	err = virtqueue_add_inbuf_ctx(rq->vq, rq->sg, 1, buf, ctx, gfp);
+ +	if (err < 0) {
+ +		if (rq->do_dma)
+ +			virtnet_rq_unmap(rq, buf, 0);
+ +		put_page(virt_to_head_page(buf));
+ +	}
+++=======
++ 	ctx = mergeable_len_to_ctx(alloc_len, xdp_headroom);
++ 	err = virtnet_rq_submit(rq, buf, small_buflen(vi), ctx, gfp);
+++>>>>>>> 29dfa436bc48 (virtio_net: check RX buffer length before DMA sync)
+  
+ -	if (err < 0)
+ -		page_pool_put_page(rq->page_pool, virt_to_head_page(buf), -1, false);
+  	return err;
+  }
+  
+* Unmerged path drivers/net/virtio_net.c

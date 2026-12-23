@@ -22,6 +22,7 @@
 #include <linux/radix-tree.h>
 #include <linux/t10-pi.h>
 #include <linux/kfifo.h>
+#include <linux/rh_kabi.h>
 
 #define NVMET_DEFAULT_VS		NVME_VS(2, 1, 0)
 
@@ -158,6 +159,14 @@ struct nvmet_sq {
 	bool			sqhd_disabled;
 #ifdef CONFIG_NVME_TARGET_AUTH
 	bool			authenticated;
+	/*
+	 * RHEL: nvmet_sq is embedded in transport-allocated queue structures,
+	 * so it cannot be extended with RH_KABI_EXTEND.  This fills the
+	 * pre-existing alignment hole between ->authenticated and
+	 * ->auth_expired_work, keeping the layout (and the CRCs of the
+	 * exported nvmet_sq_init()/nvmet_sq_destroy()) unchanged.
+	 */
+	RH_KABI_FILL_HOLE(bool auth_expiry_active)
 	struct delayed_work	auth_expired_work;
 	u16			dhchap_tid;
 	u8			sc_c;

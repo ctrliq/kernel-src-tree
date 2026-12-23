@@ -7,6 +7,7 @@
 #include <linux/sched.h>
 #include <linux/socket.h>            /* struct sockaddr_storage */
 #include <linux/types.h>             /* u8 */
+#include <linux/workqueue.h>         /* struct work_struct */
 #include <scsi/iscsi_proto.h>        /* itt_t */
 #include <target/target_core_base.h> /* struct se_cmd */
 
@@ -689,6 +690,8 @@ struct iscsit_session {
 	struct iscsi_sess_ops	*sess_ops;
 	struct se_session	*se_sess;
 	struct iscsi_portal_group *tpg;
+	RH_KABI_EXTEND(struct work_struct	time2retain_work)
+	RH_KABI_EXTEND(atomic_t		time2retain_fired)
 } ____cacheline_aligned;
 
 struct iscsi_login {
