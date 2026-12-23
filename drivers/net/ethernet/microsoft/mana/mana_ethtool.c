@@ -84,7 +84,8 @@ static int mana_get_sset_count(struct net_device *ndev, int stringset)
 		return -EINVAL;
 
 	return ARRAY_SIZE(mana_eth_stats) + num_queues *
-				(MANA_STATS_RX_COUNT + MANA_STATS_TX_COUNT);
+				(MANA_STATS_RX_COUNT + MANA_STATS_TX_COUNT +
+				 MANA_STATS_EQ_COUNT);
 }
 
 static void mana_get_strings(struct net_device *ndev, u32 stringset, u8 *data)
@@ -139,6 +140,11 @@ static void mana_get_strings(struct net_device *ndev, u32 stringset, u8 *data)
 		sprintf(p, "tx_%d_mana_map_err", i);
 		p += ETH_GSTRING_LEN;
 	}
+
+	for (i = 0; i < num_queues; i++) {
+		sprintf(p, "eq_%d_throttle_events", i);
+		p += ETH_GSTRING_LEN;
+	}
 }
 
 static void mana_get_ethtool_stats(struct net_device *ndev,
@@ -149,6 +155,7 @@ static void mana_get_ethtool_stats(struct net_device *ndev,
 	void *eth_stats = &apc->eth_stats;
 	struct mana_stats_rx *rx_stats;
 	struct mana_stats_tx *tx_stats;
+	struct gdma_eq_stats *eq_stats;
 	unsigned int start;
 	u64 packets, bytes;
 	u64 xdp_redirect;
@@ -163,6 +170,7 @@ static void mana_get_ethtool_stats(struct net_device *ndev,
 	u64 short_pkt_fmt;
 	u64 csum_partial;
 	u64 mana_map_err;
+	u64 throttled;
 	int q, i = 0;
 
 	if (!apc->port_is_up)
@@ -222,6 +230,17 @@ static void mana_get_ethtool_stats(struct net_device *ndev,
 		data[i++] = short_pkt_fmt;
 		data[i++] = csum_partial;
 		data[i++] = mana_map_err;
+	}
+
+	for (q = 0; q < num_queues; q++) {
+		eq_stats = &apc->ac->eqs[q].eq->eq.stats;
+
+		do {
+			start = u64_stats_fetch_begin_irq(&eq_stats->syncp);
+			throttled = u64_stats_read(&eq_stats->throttle_count);
+		} while (u64_stats_fetch_retry_irq(&eq_stats->syncp, start));
+
+		data[i++] = throttled;
 	}
 }
 

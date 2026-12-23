@@ -33,7 +33,7 @@ int mr_check_range(struct rxe_mr *mr, u64 iova, size_t length)
 	case IB_MR_TYPE_USER:
 	case IB_MR_TYPE_MEM_REG:
 		if (iova < mr->iova || length > mr->length ||
-		    iova > mr->iova + mr->length - length)
+		    iova - mr->iova > mr->length - length)
 			return -EFAULT;
 		return 0;
 

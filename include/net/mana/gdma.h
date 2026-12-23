@@ -6,6 +6,8 @@
 
 #include <linux/dma-mapping.h>
 #include <linux/netdevice.h>
+#include <linux/rh_kabi.h>
+#include <linux/u64_stats_sync.h>
 
 #include "shm_channel.h"
 
@@ -55,6 +57,7 @@ enum gdma_work_request_flags {
 
 enum gdma_eqe_type {
 	GDMA_EQE_COMPLETION		= 3,
+	GDMA_EQE_THROTTLE		= 4,
 	GDMA_EQE_TEST_EVENT		= 64,
 	GDMA_EQE_HWC_INIT_EQ_ID_DB	= 129,
 	GDMA_EQE_HWC_INIT_DATA		= 130,
@@ -229,6 +232,7 @@ struct gdma_dev {
 
 #define GDMA_CQE_SIZE 64
 #define GDMA_EQE_SIZE 16
+#define GDMA_EQ_MAX_CHILD_CQ 2
 #define GDMA_MAX_SQE_SIZE 512
 #define GDMA_MAX_RQE_SIZE 256
 
@@ -257,6 +261,11 @@ struct gdma_event {
 };
 
 struct gdma_queue;
+
+struct gdma_eq_stats {
+	u64_stats_t throttle_count;
+	struct u64_stats_sync syncp;
+};
 
 struct mana_eq {
 	struct gdma_queue *eq;
@@ -309,6 +318,10 @@ struct gdma_queue {
 			unsigned int msix_index;
 
 			u32 log2_throttle_limit;
+
+			/* Only allocated by in-tree mana; hide growth from kABI CRCs. */
+			RH_KABI_EXTEND(struct gdma_eq_stats stats)
+			RH_KABI_EXTEND(struct gdma_queue __rcu *child_cq[GDMA_EQ_MAX_CHILD_CQ])
 		} eq;
 
 		struct {
@@ -425,6 +438,7 @@ int mana_gd_create_mana_wq_cq(struct gdma_dev *gd,
 			      const struct gdma_queue_spec *spec,
 			      struct gdma_queue **queue_ptr);
 
+bool mana_gd_detach_cq(struct gdma_context *gc, struct gdma_queue *queue);
 void mana_gd_destroy_queue(struct gdma_context *gc, struct gdma_queue *queue);
 
 int mana_gd_poll_cq(struct gdma_queue *cq, struct gdma_comp *comp, int num_cqe);
@@ -547,12 +561,16 @@ enum {
 /* Driver can handle holes (zeros) in the device list */
 #define GDMA_DRV_CAP_FLAG_1_DEV_LIST_HOLES_SUP BIT(11)
 
+/* Driver supports handling throttled EQEs */
+#define GDMA_DRV_CAP_FLAG_1_THROTTLED_EVENT_QUEUE BIT_ULL(32)
+
 #define GDMA_DRV_CAP_FLAGS1 \
 	(GDMA_DRV_CAP_FLAG_1_EQ_SHARING_MULTI_VPORT | \
 	 GDMA_DRV_CAP_FLAG_1_NAPI_WKDONE_FIX | \
 	 GDMA_DRV_CAP_FLAG_1_HWC_TIMEOUT_RECONFIG | \
 	 GDMA_DRV_CAP_FLAG_1_VARIABLE_INDIRECTION_TABLE_SUPPORT | \
-	 GDMA_DRV_CAP_FLAG_1_DEV_LIST_HOLES_SUP)
+	 GDMA_DRV_CAP_FLAG_1_DEV_LIST_HOLES_SUP | \
+	 GDMA_DRV_CAP_FLAG_1_THROTTLED_EVENT_QUEUE)
 
 #define GDMA_DRV_CAP_FLAGS2 0
 
