@@ -1,0 +1,87 @@
+pidfd: restrict task access ioctls to the caller's pid namespace
+
+jira KERNEL-2100
+cve CVE-2026-143175
+Rebuild_History Non-Buildable kernel-6.12.0-264.29.1.el10_3
+commit-author Chen Linxuan <me@black-desk.cn>
+commit ee8323fdc827c580425644db605a4be776cace57
+Empty-Commit: Cherry-Pick Conflicts during history rebuild.
+Will be included in final tarball splat. Ref for failed cherry-pick at:
+ciq/ciq_backports/kernel-6.12.0-264.29.1.el10_3/ee8323fd.failed
+
+pidfds can cross pid namespace boundaries: a task may obtain one for a
+process outside of its own pid namespace hierarchy through SO_PASSPIDFD
+or SO_PEERPIDFD, via SCM_RIGHTS, or through file descriptor inheritance.
+
+The namespace ioctls gate access with a ptrace check against the
+target's credentials only. That check does not account for the pid
+namespace relationship between the caller and the target, so a task
+inside a pid namespace can use a pidfd obtained across that boundary to
+acquire namespace file descriptors of a task outside of its hierarchy.
+
+procfs exposes the equivalent information only for tasks visible in the
+reader's pid namespace, and PIDFD_GET_INFO already answers with -EREMOTE
+for targets outside the caller's hierarchy. Extend that policy to the
+namespace ioctls: fail with -EREMOTE unless the target is visible in the
+caller's active pid namespace. Callers in ancestor pid namespaces are
+unaffected.
+
+Unlike PIDFD_GET_INFO, the visibility check is performed after the task
+lookup here, so reaped targets outside of the caller's pid namespace
+hierarchy answer -ESRCH instead of -EREMOTE.
+
+Link: https://lore.kernel.org/all/CAG48ez1T5-tUHVK_iHsgUtWa-inVdrZxA3E-ZCW0iENJvasKfg@mail.gmail.com
+Link: https://lore.kernel.org/all/20260925-gewischt-auftrag-tierzucht-c153cb3f9f74@brauner
+	Suggested-by: Jann Horn <jannh@google.com>
+	Suggested-by: Christian Brauner <brauner@kernel.org>
+Fixes: 5b08bd408534 ("pidfs: allow retrieval of namespace file descriptors")
+	Cc: stable@vger.kernel.org
+	Signed-off-by: Chen Linxuan <me@black-desk.cn>
+Link: https://patch.msgid.link/20261027-pidfd-task-access-v1-1-d46cf0fa4ca1@black-desk.cn
+	Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+(cherry picked from commit ee8323fdc827c580425644db605a4be776cace57)
+	Signed-off-by: Jonathan Maple <jmaple@ciq.com>
+
+# Conflicts:
+#	fs/pidfs.c
+diff --cc fs/pidfs.c
+index 7e10fac8e623,d1aa0229866a..000000000000
+--- a/fs/pidfs.c
++++ b/fs/pidfs.c
+@@@ -408,6 -590,32 +408,35 @@@ static long pidfd_ioctl(struct file *fi
+  	if (arg)
+  		return -EINVAL;
+  
+++<<<<<<< HEAD
+++=======
++ 	/*
++ 	 * Require the target to be visible in the caller's pid namespace
++ 	 * for operations that grant access to its resources, mirroring
++ 	 * procfs and PIDFD_GET_INFO.
++ 	 */
++ 	if (!pid_in_current_pidns(pidfd_pid(file)))
++ 		return -EREMOTE;
++ 
++ 	/*
++ 	 * We're trying to open a file descriptor to the namespace so perform a
++ 	 * filesystem cred ptrace check. Hold @task's exec_update_lock for the
++ 	 * duration of the ptrace check and the namespace lookup so that the
++ 	 * credentials used for the access decision match those of @task at the
++ 	 * time its namespace is read, preventing a concurrent execve() from
++ 	 * swapping the task's credentials in between the check and the use. We
++ 	 * mirror nsfs behavior.
++ 	 */
++ 	error = down_read_killable(&task->signal->exec_update_lock);
++ 	if (error)
++ 		return error;
++ 
++ 	if (!ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS)) {
++ 		error = -EACCES;
++ 		goto out_unlock;
++ 	}
++ 
+++>>>>>>> ee8323fdc827 (pidfd: restrict task access ioctls to the caller's pid namespace)
+  	scoped_guard(task_lock, task) {
+  		nsp = task->nsproxy;
+  		if (nsp)
+* Unmerged path fs/pidfs.c
