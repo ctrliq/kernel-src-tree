@@ -17,6 +17,7 @@
 #include <linux/cache.h>
 #include <linux/crypto.h>
 #include <linux/export.h>
+#include <linux/fips.h>
 #include <linux/module.h>
 #include <linux/unaligned.h>
 #include "fips-aes.h"
@@ -331,6 +332,8 @@ int aes_expandkey(struct crypto_aes_ctx *ctx, const u8 *in_key,
 		return -EINVAL;
 	ctx->key_length = key_len;
 	aes_expandkey_generic(ctx->key_enc, ctx->key_dec, in_key, key_len);
+
+	ctx->fips_approved = fips_enabled;
 	return 0;
 }
 EXPORT_SYMBOL(aes_expandkey);
