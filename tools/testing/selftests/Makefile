@@ -226,6 +226,15 @@ else
   DEFAULT_INSTALL_HDR_PATH := 1
 endif
 
+# The config of the kernel the tests are built against. It is installed
+# for run_kselftest.sh --skip-unconfigured.
+KCONFIG_CONFIG ?= .config
+ifeq ($(filter /%,$(KCONFIG_CONFIG)),)
+  KERNEL_CONFIG := $(or $(abs_objtree),$(abs_srctree))/$(KCONFIG_CONFIG)
+else
+  KERNEL_CONFIG := $(KCONFIG_CONFIG)
+endif
+
 # Prepare for headers install
 include $(top_srcdir)/scripts/subarch.include
 ARCH           ?= $(SUBARCH)
@@ -307,6 +316,12 @@ ifdef INSTALL_PATH
 	install -m 744 kselftest/ktap_helpers.sh $(INSTALL_PATH)/kselftest/
 	install -m 744 kselftest/ksft.py $(INSTALL_PATH)/kselftest/
 	install -m 744 run_kselftest.sh $(INSTALL_PATH)/
+	@# Don't leave the config of an earlier kernel behind.
+	@if [ -r $(KERNEL_CONFIG) ]; then \
+		install -m 644 $(KERNEL_CONFIG) $(INSTALL_PATH)/kernel-config; \
+	else \
+		rm -f $(INSTALL_PATH)/kernel-config; \
+	fi
 	: > $(TEST_LIST)
 	@ret=1;	\
 	for TARGET in $(TARGETS) $(INSTALL_DEP_TARGETS); do \

@@ -33,6 +33,9 @@ Usage: $0 [OPTIONS]
   -h | --help			Show this usage info
   -o | --override-timeout	Number of seconds after which we timeout
   -T | --timed			Print the time spent on each test
+  -u | --skip-unconfigured	Skip collections whose config options are not all
+				enabled in the config of the kernel the tests were
+				built against
 EOF
 	exit $1
 }
@@ -43,6 +46,7 @@ SKIP=""
 dryrun=""
 kselftest_override_timeout=""
 ERROR_ON_FAIL=true
+skip_unconfigured=""
 while true; do
 	case "$1" in
 		-s | --summary)
@@ -109,6 +113,9 @@ while true; do
 			fi
 			per_test_timing=1
 			shift ;;
+		-u | --skip-unconfigured)
+			skip_unconfigured=1
+			shift ;;
 		-h | --help)
 			usage 0 ;;
 		"")
@@ -149,6 +156,29 @@ if [ -n "$SKIP" ]; then
 	done
 fi
 
+KERNEL_CONFIG="$BASE_DIR"/kernel-config
+if [ -n "$skip_unconfigured" ] && [ ! -r "$KERNEL_CONFIG" ]; then
+	echo "$0: Could not find the kernel config that the tests were" \
+	     "built against ($KERNEL_CONFIG)" >&2
+	exit 1
+fi
+
+# Print the options that the config file of collection enables (y or m),
+# but that are not enabled in the kernel config.
+get_missing_configs()
+{
+	local collection=$1
+	local fragment="$BASE_DIR/$collection/config"
+	local opt
+
+	[ -r "$fragment" ] || return 0
+	# Extract config names that are enabled (y/m) and print the ones
+	# the kernel config does not enable.
+	for opt in $(sed -n 's/^\(CONFIG_[A-Za-z0-9_]*\)=[ym][[:space:]]*$/\1/p' "$fragment"); do
+		grep -q "^$opt=[ym]$" "$KERNEL_CONFIG" || echo "$opt"
+	done
+}
+
 curdir=$(pwd)
 total=$(echo "$available" | wc -w)
 collections=$(echo "$available" | cut -d: -f1 | sort | uniq)
@@ -159,6 +189,18 @@ ktap_set_plan "$total"
 for collection in $collections ; do
 	[ -w /dev/kmsg ] && echo "kselftest: Running tests in $collection" >> /dev/kmsg
 	tests=$(echo "$available" | grep "^$collection:" | cut -d: -f2)
+	if [ -n "$skip_unconfigured" ]; then
+		missing_configs=$(get_missing_configs "$collection")
+		if [ -n "$missing_configs" ]; then
+			for test in $tests ; do
+				TEST_HDR_MSG="selftests: $collection: $(basename "$test")"
+				echo "# $TEST_HDR_MSG"
+				ktap_print_msg "missing configs:" $missing_configs
+				ktap_test_skip "$TEST_HDR_MSG"
+			done
+			continue
+		fi
+	fi
 	$dryrun cd "$collection" && $dryrun run_many $tests
 	$dryrun cd "$curdir"
 done
