@@ -1178,7 +1178,9 @@ static struct snd_soc_acpi_adr_device *find_acpi_adr_device(struct device *dev,
 		struct snd_soc_acpi_endpoint *endpoints;
 		int amp_group_id = 1;
 
-		if (sdw_device->id.part_id != codec_info_list[i].part_id)
+		if (sdw_device->id.part_id != codec_info_list[i].part_id ||
+		    (codec_info_list[i].version_id &&
+		     sdw_device->id.sdw_version != codec_info_list[i].version_id))
 			continue;
 
 		endpoints = devm_kcalloc(dev, codec_info_list[i].dai_num,
@@ -1217,13 +1219,20 @@ static struct snd_soc_acpi_adr_device *find_acpi_adr_device(struct device *dev,
 			}
 			ep_index++;
 		}
+		if (!ep_index) {
+			dev_err(dev, "No matching endpoint for part %#x on link %u\n",
+				sdw_device->id.part_id, sdw_device->bus->link_id);
+			return NULL;
+		}
+
 		adr_dev[index].endpoints = endpoints;
 		adr_dev[index].num_endpoints = ep_index;
 		break;
 	}
 
 	if (i == asoc_sdw_get_codec_info_list_count()) {
-		dev_err(dev, "part id %#x is not supported\n", sdw_device->id.part_id);
+		dev_err(dev, "Unsupported SoundWire part %#x version %u\n",
+			sdw_device->id.part_id, sdw_device->id.sdw_version);
 		return NULL;
 	}
 
@@ -1386,8 +1395,10 @@ static struct snd_soc_acpi_mach *hda_sdw_machine_select(struct snd_sof_dev *sdev
 	if (chip->hw_ip_version < SOF_INTEL_ACE_2_0)
 		return NULL;
 
-	if (!peripherals->num_peripherals)
+	if (!chip->platform || !*chip->platform) {
+		dev_err(sdev->dev, "Missing SoundWire topology platform\n");
 		return NULL;
+	}
 
 	/* Create default SDW mach */
 	mach = devm_kzalloc(sdev->dev, sizeof(*mach), GFP_KERNEL);
@@ -1395,8 +1406,15 @@ static struct snd_soc_acpi_mach *hda_sdw_machine_select(struct snd_sof_dev *sdev
 		return NULL;
 
 	/* Get link mask and link number */
-	for (i = 0; i < peripherals->num_peripherals; i++)
-		link_mask |= BIT(peripherals->array[i]->bus->link_id);
+	for (i = 0; i < peripherals->num_peripherals; i++) {
+		unsigned int id = peripherals->array[i]->bus->link_id;
+
+		if (id >= SDW_INTEL_MAX_LINKS || !(hdev->info.link_mask & BIT(id))) {
+			dev_err(sdev->dev, "Invalid SoundWire link %u\n", id);
+			return NULL;
+		}
+		link_mask |= BIT(id);
+	}
 
 	link_num = hweight32(link_mask);
 	/* An empty adr_link is needed to terminate the adr_link loop */
@@ -1425,6 +1443,8 @@ static struct snd_soc_acpi_mach *hda_sdw_machine_select(struct snd_sof_dev *sdev
 	 */
 	mach->sof_tplg_filename = devm_kasprintf(sdev->dev, GFP_KERNEL,
 						 "sof-%s-dummy.tplg", chip->platform);
+	if (!mach->sof_tplg_filename)
+		return NULL;
 
 	dev_info(sdev->dev, "Use SoundWire default machine driver with function topologies\n");
 	return mach;
