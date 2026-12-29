@@ -466,6 +466,7 @@ static int seg6_input_core(struct net *net, struct sock *sk,
 
 	local_bh_disable();
 	dst = dst_cache_get(&slwt->cache);
+	skb_dst_drop(skb);
 
 	if (!dst) {
 		ip6_route_input(skb);
@@ -475,7 +476,6 @@ static int seg6_input_core(struct net *net, struct sock *sk,
 					  &ipv6_hdr(skb)->saddr);
 		}
 	} else {
-		skb_dst_drop(skb);
 		skb_dst_set(skb, dst);
 	}
 	local_bh_enable();
