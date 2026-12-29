@@ -1176,7 +1176,6 @@ bool nft_pipapo_avx2_lookup(const struct net *net, const struct nft_set *set,
 
 	nft_pipapo_avx2_prepare();
 
-next_match:
 	nft_pipapo_for_each_field(f, i, m) {
 		bool last = i == m->field_count - 1, first = !i;
 
@@ -1222,6 +1221,7 @@ next_match:
 
 #undef NFT_SET_PIPAPO_AVX2_LOOKUP
 
+next_match:
 		if (ret < 0)
 			goto out;
 
@@ -1229,7 +1229,8 @@ next_match:
 			*ext = &f->mt[ret].e->ext;
 			if (unlikely(nft_set_elem_expired(*ext) ||
 				     !nft_set_elem_active(*ext, genmask))) {
-				ret = 0;
+				ret = pipapo_refill(res, f->bsize, f->rules,
+						    fill, f->mt, last);
 				goto next_match;
 			}
 
