@@ -449,6 +449,9 @@ int dlm_search_rsb_tree(struct rb_root *tree, char *name, int len,
 	struct dlm_rsb *r;
 	int rc;
 
+	if (len < 0 || len > DLM_RESNAME_MAXLEN)
+		return -EINVAL;
+
 	while (node) {
 		r = rb_entry(node, struct dlm_rsb, res_hashnode);
 		rc = rsb_cmp(r, name, len);
@@ -819,7 +822,7 @@ static int find_rsb(struct dlm_ls *ls, char *name, int len, int from_nodeid,
 	uint32_t hash, b;
 	int dir_nodeid;
 
-	if (len > DLM_RESNAME_MAXLEN)
+	if (len < 0 || len > DLM_RESNAME_MAXLEN)
 		return -EINVAL;
 
 	hash = jhash(name, len, 0);
@@ -917,7 +920,7 @@ int dlm_master_lookup(struct dlm_ls *ls, int from_nodeid, char *name, int len,
 	int our_nodeid = dlm_our_nodeid();
 	int dir_nodeid, error, toss_list = 0;
 
-	if (len > DLM_RESNAME_MAXLEN)
+	if (len < 0 || len > DLM_RESNAME_MAXLEN)
 		return -EINVAL;
 
 	if (from_nodeid == our_nodeid) {
